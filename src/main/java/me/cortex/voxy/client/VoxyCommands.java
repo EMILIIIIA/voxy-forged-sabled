@@ -82,6 +82,10 @@ public class VoxyCommands {
                         .executes(VoxyCommands::toggleCurveFix)
                         .then(Commands.literal("on").executes(ctx->setCurveFix(ctx, true)))
                         .then(Commands.literal("off").executes(ctx->setCurveFix(ctx, false))))
+                .then(Commands.literal("waterfix")
+                        .executes(VoxyCommands::toggleWaterFix)
+                        .then(Commands.literal("on").executes(ctx->setWaterFix(ctx, true)))
+                        .then(Commands.literal("off").executes(ctx->setWaterFix(ctx, false))))
                 .then(imports);
     }
 
@@ -102,6 +106,16 @@ public class VoxyCommands {
     private static int setCurveFix(CommandContext<CommandSourceStack> ctx, boolean on) {
         VoxyConfig.CONFIG.curveFix = on;
         ctx.getSource().sendSuccess(()->Component.literal("Voxy world-curve fix " + (on ? "ENABLED (seamless + smooth)" : "DISABLED (original curve)")), false);
+        return 0;
+    }
+
+    private static int toggleWaterFix(CommandContext<CommandSourceStack> ctx) {
+        return setWaterFix(ctx, !VoxyConfig.CONFIG.waterFix);
+    }
+
+    private static int setWaterFix(CommandContext<CommandSourceStack> ctx, boolean on) {
+        VoxyConfig.CONFIG.waterFix = on;
+        ctx.getSource().sendSuccess(()->Component.literal("Voxy LOD water-surface fix " + (on ? "ENABLED (one sea height at every LOD level)" : "DISABLED (per-level water height step)")), false);
         return 0;
     }
 

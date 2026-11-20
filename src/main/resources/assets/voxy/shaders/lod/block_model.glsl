@@ -42,3 +42,10 @@ bool modelIsTranslucent(BlockModel model) {
 bool modelIsShaded(BlockModel model) {
     return ((model.flagsA)&8u) != 0;
 }
+
+//Fluid (water/lava) model: its surface sits inside the block instead of on its top, and - unlike every
+//other model - a coarse LOD voxel made of it can end well below the voxel top. setupQuad uses this to
+//put a LOD fluid surface on the real fluid level and to run the fluid walls up to that surface.
+bool modelIsFluid(BlockModel model) {
+    return ((model.flagsA)&16u) != 0;
+}

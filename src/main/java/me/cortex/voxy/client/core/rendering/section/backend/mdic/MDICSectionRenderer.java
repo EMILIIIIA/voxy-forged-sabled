@@ -171,6 +171,14 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         // World-curvature fix toggle (see /voxy curvefix). 1.0 = fixed curve, 0.0 = original curve.
         MemoryUtil.memPutFloat(ptr, VoxyConfig.CONFIG.curveFix ? 1.0f : 0.0f); ptr += 4;
 
+        // The dimension's sea level (world Y). The LOD water surface is snapped onto it so that the sea is
+        // drawn at the same height at every LOD level instead of at each level's own voxel grid, which
+        // otherwise steps a block at a level handoff (see /voxy waterfix and setupQuad in lod/quad_util.glsl).
+        // 0.0 disables the snap.
+        var level = Minecraft.getInstance().level;
+        float seaLevel = (VoxyConfig.CONFIG.waterFix && level != null) ? level.getSeaLevel() : 0.0f;
+        MemoryUtil.memPutFloat(ptr, seaLevel); ptr += 4;
+
         UploadStream.INSTANCE.commit();
     }
 

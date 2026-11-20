@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.1.1 — 2026-11-20
+
+### Fixes
+- **The seam across the ocean between two LOD levels is gone.** A LOD voxel that contains water is drawn as
+  water up to its own top, because the mip cannot say where inside the voxel the water surface actually was.
+  That rounds the sea surface up to the voxel grid of whichever LOD level is drawn - 1 block above the real
+  surface (62.875) for every level of a sea-level-63 overworld - so the height changed at a level handoff,
+  and since water side faces against water are culled there was no wall closing the step: an open,
+  see-through slit along the whole ring, visible as one line across the ocean when flying high. The
+  level-0 ring drew it at the true height (which is why the vanilla<->LOD boundary, also level 0, was
+  seamless), every coarser ring 1 block higher, so exactly one such line existed: at the first level
+  handoff. Level-0 detail and the vanilla chunks agree, so only the coarse rings needed fixing:
+  - The LOD shader now snaps the single water voxel of each column that straddles the dimension's sea
+    surface onto that surface, at every LOD level, so the sea is drawn at one height everywhere
+    (`uSeaLevel`; 0 disables it). Works in the Nether's lava sea as well (sea level 32).
+  - Fluid walls at coarse LOD now run up to the fluid surface instead of stopping up to a whole block
+    short of it (the model's own 8/9 of a block was being scaled by the voxel size), which is what left a
+    slit along distant shorelines - and would have reopened the step at a level handoff.
+  - Toggle for A/B comparison: `/voxy waterfix on|off` (config `waterFix`, on by default).
+
 ## 1.1.0 — 2026-10-02
 
 ### Fixes

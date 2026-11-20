@@ -74,6 +74,14 @@ public class VoxyConfig {
     // the section origin, so it cuts at the boundary and snaps every 32 blocks). Uploaded to the shader as uCurveFix.
     public boolean curveFix = true;
 
+    // Runtime toggle for the coarse-LOD water-surface fix. Toggled in-game via "/voxy waterfix". A mipped
+    // voxel that contains fluid is drawn up to its own top, so at every LOD level above 0 the sea surface
+    // used to snap to that level's voxel grid - one block above the real surface for the sea-level-63
+    // overworld - which is a visible step across the whole ocean at a LOD level handoff. true = snap the
+    // sea surface back onto the dimension's sea level (uploaded to the shader as uSeaLevel), false = the
+    // old per-level rounding.
+    public boolean waterFix = true;
+
     // LOD boundary buffer: extra INWARD shrink of each vanilla chunk's occlusion box, on top of the
     // 1-block margin outline.vsh already adds to match Sodium's render test. 0 is correct now that the
     // outermost-ring cull (MixinRenderSectionManager) + exact occlusion alignment (ChunkBoundRenderer)

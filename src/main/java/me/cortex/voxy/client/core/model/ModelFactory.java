@@ -628,6 +628,12 @@ public class ModelFactory {
         //TODO: THIS
         modelFlags |= isShaded?8:0;//model has AO and shade
 
+        //Is a fluid (water/lava). The LOD vertex shader needs this to place a coarse LOD fluid surface on the
+        //real fluid level and to run the fluid walls up to it (see setupQuad in lod/quad_util.glsl): a mip
+        //voxel of fluid is drawn up to its own top, so at coarse LOD the sea surface otherwise sits a block
+        //too high and steps at every LOD level handoff.
+        modelFlags |= isFluid?16:0;
+
         //modelFlags |= blockRenderLayer == RenderLayer.getSolid()?0:1;// should discard alpha
         MemoryUtil.memPutInt(uploadPtr, modelFlags); uploadPtr += 4;
 

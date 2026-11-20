@@ -44,6 +44,9 @@ struct QuadData {
     vec3 basePoint;
     vec2 quadSizeAddin;
     vec2 uvCorner;
+    //Texture tiles the quad spans. Normally the same as quadSizeAddin (one model tile per voxel), but it is
+    //kept apart so that moving a fluid wall's top (see setupQuad) does not also stretch its texture.
+    vec2 uvSpan;
 };
 
 uint makeQuadFlags(uint faceData, uint modelId, ivec2 quadSize, const in BlockModel model, uint face) {
@@ -155,6 +158,44 @@ void setupQuad(out QuadData quad, const in Quad rawQuad, uvec2 sPos, bool genera
     // otherwise the inset scales with the voxel and the water surface droops by up to 2^lodLevel*2/16 blocks
     // at coarse LOD. At lodLevel 0 (lodScale 1) this is identical to the original.
     float depthOffset = extractFaceIndentation(faceData) / lodScale;
+
+    // ---- fluid surfaces at coarse LOD -------------------------------------------------------------
+    // A mipped voxel that holds fluid is drawn as fluid right up to its own top, and the mip cannot say
+    // where inside that voxel the fluid surface really was. For a flat sea that rounds the surface up to
+    // the voxel grid of the current LOD level, which is a different height at different levels - one
+    // block too high at every level for the sea-level-63 overworld - so the water changes height at a
+    // level handoff. There is no wall closing that step either: fluid side faces against fluid are
+    // culled. The result is a line across the whole ocean at the level boundary. Snap the one voxel of
+    // each column that straddles the dimension's sea surface onto it, so every level draws the sea at
+    // the height detail 0 and the vanilla chunks draw it at, and let the fluid walls follow that height
+    // instead of stopping short of it.
+    bool isFluid = modelIsFluid(model);
+    float fluidInset = extractFaceIndentation(model.faceData[1]);//fluid surface inset within one block
+    float fluidTop = 1.0 - fluidInset/lodScale;                  //fluid top in its voxel, voxel units
+    if (isFluid && lodScale > 1.0) {
+        //The voxel this face belongs to: a lid sits on its own voxel, a wall quad covers a vertical run of
+        //voxels and so belongs to the topmost one of them (the run always ends on the surface voxel).
+        float voxelY = float(extractPos(rawQuad).y);
+        if ((face>>1) != 0u) {
+            #ifdef USE_SINGLE_TRI
+            voxelY += 2.0*float(((face>>1) == 1u ? quadSize.y : quadSize.x) - 1);
+            #else
+            voxelY += float(((face>>1) == 1u ? quadSize.y : quadSize.x) - 1);
+            #endif
+        }
+        if (uSeaLevel > 0.5) {//0 disables the snap (dimensions without a sea, or /voxy waterfix off)
+            float voxelBaseY = float((extractLoDPosition(sPos).y << lodLevel)*32) + voxelY*lodScale;
+            float seaSurfaceY = uSeaLevel - fluidInset;//where vanilla draws the sea surface
+            if (voxelBaseY <= seaSurfaceY && seaSurfaceY < voxelBaseY + lodScale) {
+                fluidTop = (seaSurfaceY - voxelBaseY)/lodScale;
+            }
+        }
+        if ((face>>1) == 0u && (face&1u) == 1u) {
+            //The lid: put it on the fluid surface instead of on the scaled voxel top
+            depthOffset = 1.0 - fluidTop;
+        }
+    }
+
     quadStart += swizzelDataAxis(face>>1, vec3(faceSize.xz, mix(depthOffset, 1.0-depthOffset, float(face&1u))));
 
     quad.lodScale = lodScale;
@@ -166,6 +207,20 @@ void setupQuad(out QuadData quad, const in Quad rawQuad, uvec2 sPos, bool genera
     quad.quadSizeAddin = faceSize.yw + quadSize - 1;
     #endif
     quad.uvCorner = faceSize.xz;
+    quad.uvSpan = quad.quadSizeAddin;
+
+    if (isFluid && lodScale > 1.0 && (face>>1) != 0u) {
+        //Walls run up to the fluid surface. Scaling the model's own 8/9 of a block by lodScale instead left
+        //them up to a whole block short of the lid at coarse LOD, which is a see-through slit along every
+        //distant shoreline (and it would reopen the step the lid fix closes at a level handoff).
+        #ifdef USE_SINGLE_TRI
+        float wallTop = fluidTop*2.0 + float(((face>>1) == 1u ? quadSize.y : quadSize.x) - 1)*2.0;
+        #else
+        float wallTop = fluidTop + float(((face>>1) == 1u ? quadSize.y : quadSize.x) - 1);
+        #endif
+        if ((face>>1) == 1u) quad.quadSizeAddin.y = wallTop;
+        else quad.quadSizeAddin.x = wallTop;
+    }
 }
 
 // Apply spherical world curvature effect (inspired by Distant Horizons)
@@ -229,7 +284,7 @@ vec4 getQuadCornerPos(in QuadData quad, uint cornerId) {
 
 #ifndef USE_NV_BARRY
 vec2 getCornerUV(const in QuadData quad, uint cornerId) {
-    return quad.uvCorner + quad.quadSizeAddin*vec2((cornerId>>1)&1u, cornerId&1u);
+    return quad.uvCorner + quad.uvSpan*vec2((cornerId>>1)&1u, cornerId&1u);
 }
 #endif
 
