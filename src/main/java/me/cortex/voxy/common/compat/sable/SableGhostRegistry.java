@@ -309,18 +309,40 @@ public final class SableGhostRegistry {
             section.lvl0NonAirCount = countNonAir(section.section);
             section.setPosition(ghost.sx, ghost.sy, ghost.sz);
             WorldConversionFactory.mipSection(section, this.engine.getMapper());
+            // Mirror terrain ingest: a section the engine has never seen has to be marked active, or
+            // the renderer may not consider it part of the world it draws.
+            this.engine.markActive();
             WorldUpdater.insertUpdate(this.engine, section);
             final long elapsed = System.nanoTime() - t0;
             this.writeNanos += elapsed;
             if (elapsed > this.maxWriteNanos) this.maxWriteNanos = elapsed;
             this.writeCount++;
             this.rebuilds++;
+            // Read the section back: if another structure (or a concurrent terrain ingest) clobbered
+            // these cells, the ghost is in the store but not on screen - exactly the symptom to catch.
+            final long present = this.countCellsInSection(ghost, wanted);
+            if (present != wanted.size()) {
+                Logger.warn("[Voxy] Sable LOD: section " + ghost.sx + "," + ghost.sy + "," + ghost.sz
+                        + " holds " + present + "/" + wanted.size() + " ghost cells right after writing");
+            }
         } catch (final IllegalStateException e) {
             // World went away mid-frame (level change) - the registry is discarded with the engine.
             Logger.warn("[Voxy] Sable LOD: dropping ghost write, world is no longer live");
         } catch (final Throwable t) {
             Logger.error("[Voxy] Sable LOD: failed to write ghost section", t);
         }
+    }
+
+    /** How many of the given cells are in this section right now (write verification). */
+    private long countCellsInSection(final GhostSection ghost, final Long2LongOpenHashMap cells) {
+        final long[] level0 = this.readLevel0(ghost);
+        long present = 0;
+        for (final Long2LongMap.Entry entry : cells.long2LongEntrySet()) {
+            if (level0[(int) entry.getLongKey()] == entry.getLongValue()) {
+                present++;
+            }
+        }
+        return present;
     }
 
     /** Copies the 16&sup3; level-0 slice of the 32&sup3; world section that owns this chunk section. */

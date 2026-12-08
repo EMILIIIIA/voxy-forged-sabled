@@ -1081,8 +1081,8 @@ final class SableBaker {
             int written = 0;
             for (final Tracked tracked : TRACKED.values()) {
                 if (tracked.cachedBake == null || !tracked.baked
+                        || tracked.flushedVersion != tracked.cacheVersion
                         || tracked.savedVersion == tracked.flushedVersion) {
-                    // Unchanged since the last save: do not rewrite the file every 30 s.
                     continue;
                 }
                 if (written >= MAX_PERSIST_SHIPS || cellsWritten > MAX_PERSIST_CELLS) {
