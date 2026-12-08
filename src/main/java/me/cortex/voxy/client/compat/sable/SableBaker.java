@@ -600,6 +600,93 @@ final class SableBaker {
         }
     }
 
+    /**
+     * Dumps everything needed to tell why a structure is or is not baking: the pose, Sable's own
+     * world-space bounds, the plot chunk range, which coordinate space was chosen and the last
+     * validation error.
+     */
+    static void appendDebug(final List<String> out) {
+        final Minecraft minecraft = Minecraft.getInstance();
+        if (minecraft.level == null) {
+            out.add("debug: no level loaded");
+            return;
+        }
+        final ClientSubLevelContainer container;
+        try {
+            container = SubLevelContainer.getContainer(minecraft.level);
+        } catch (final Throwable t) {
+            out.add("debug: Sable container unavailable (" + t + ")");
+            return;
+        }
+        if (container == null) {
+            out.add("debug: Sable has no container for this level");
+            return;
+        }
+        final List<? extends SubLevel> subLevels = container.getAllSubLevels();
+        out.add("debug: client sub-levels = " + subLevels.size()
+                + ", engine = " + (engine == null ? "none" : "ok")
+                + ", min chunks = " + String.format(java.util.Locale.ROOT, "%.1f", effectiveMinChunks(minecraft)));
+        final java.util.ArrayList<ClientSubLevel> nearest = new java.util.ArrayList<>();
+        for (final SubLevel raw : subLevels) {
+            if (raw instanceof ClientSubLevel client) {
+                nearest.add(client);
+            }
+        }
+        nearest.sort(java.util.Comparator.comparingDouble(s -> minDistanceSq(minecraft, s)));
+        for (int i = 0; i < Math.min(5, nearest.size()); i++) {
+            final ClientSubLevel subLevel = nearest.get(i);
+            final Tracked tracked = TRACKED.get(subLevel.getUniqueId());
+            final Pose3dc pose = subLevel.renderPose();
+            final BoundingBox3dc bounds = subLevel.boundingBox();
+            final LevelPlot plot = subLevel.getPlot();
+            final StringBuilder line = new StringBuilder("  ").append(subLevel.getUniqueId());
+            line.append(" dist=").append(String.format(java.util.Locale.ROOT, "%.0f", Math.sqrt(minDistanceSq(minecraft, subLevel))));
+            if (pose != null) {
+                line.append(" pose=").append(String.format(java.util.Locale.ROOT, "%.1f/%.1f/%.1f",
+                        pose.position().x(), pose.position().y(), pose.position().z()));
+            } else {
+                line.append(" pose=null");
+            }
+            if (bounds != null) {
+                line.append(" bbox=").append(String.format(java.util.Locale.ROOT, "%.0f..%.0f/%.0f..%.0f/%.0f..%.0f",
+                        bounds.minX(), bounds.maxX(), bounds.minY(), bounds.maxY(), bounds.minZ(), bounds.maxZ()));
+            }
+            if (plot != null) {
+                final ChunkPos min = plot.getChunkMin();
+                final ChunkPos max = plot.getChunkMax();
+                line.append(" plotChunks=").append(min).append("..").append(max);
+                try {
+                    line.append(" loaded=").append(plot.getLoadedChunks().size());
+                } catch (final Throwable ignored) {
+                }
+            }
+            if (tracked != null) {
+                line.append(" baked=").append(tracked.baked)
+                        .append(" present=").append(tracked.present)
+                        .append(" offset=").append(String.format(java.util.Locale.ROOT, "%.0f/%.0f", tracked.offsetX, tracked.offsetZ))
+                        .append(" bakes=").append(tracked.bakes);
+                if (tracked.offsetFailures > 0) {
+                    line.append(" offsetFailures=").append(tracked.offsetFailures)
+                            .append(" lastError=").append(String.format(java.util.Locale.ROOT, "%.1f", tracked.lastError));
+                }
+            } else {
+                line.append(" (not tracked yet)");
+            }
+            out.add(line.toString());
+        }
+    }
+
+    private static double minDistanceSq(final Minecraft minecraft, final SubLevel subLevel) {
+        if (minecraft.player == null) {
+            return Double.MAX_VALUE;
+        }
+        final Pose3dc pose = subLevel.logicalPose();
+        final double dx = pose.position().x() - minecraft.player.getX();
+        final double dy = pose.position().y() - minecraft.player.getY();
+        final double dz = pose.position().z() - minecraft.player.getZ();
+        return dx * dx + dy * dy + dz * dz;
+    }
+
     static int clearGhosts() {
         final int sections = engine == null ? 0 : SableGhostRegistry.of(engine).sectionCount();
         if (engine != null) {

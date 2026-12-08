@@ -101,6 +101,21 @@ public final class SableBridge {
         return out;
     }
 
+    /** Diagnostic dump: pose, bounds, plot range, chosen coordinate space and validation error. */
+    public static List<String> debug() {
+        final List<String> out = new ArrayList<>();
+        if (!isPresent()) {
+            out.add("Sable: not installed");
+            return out;
+        }
+        try {
+            SableBaker.appendDebug(out);
+        } catch (final Throwable t) {
+            out.add("debug failed: " + t);
+        }
+        return out;
+    }
+
     public static int clearGhosts() {
         if (!isPresent()) {
             return 0;

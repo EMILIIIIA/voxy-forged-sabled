@@ -92,7 +92,8 @@ public class VoxyCommands {
                         .then(Commands.literal("on").executes(ctx->setSableCompat(ctx, true)))
                         .then(Commands.literal("off").executes(ctx->setSableCompat(ctx, false)))
                         .then(Commands.literal("clear").executes(VoxyCommands::sableClear))
-                        .then(Commands.literal("rebake").executes(VoxyCommands::sableRebake)))
+                        .then(Commands.literal("rebake").executes(VoxyCommands::sableRebake))
+                        .then(Commands.literal("debug").executes(VoxyCommands::sableDebug)))
                 .then(imports);
     }
 
@@ -150,6 +151,13 @@ public class VoxyCommands {
     private static int sableRebake(CommandContext<CommandSourceStack> ctx) {
         me.cortex.voxy.client.compat.sable.SableBridge.forceRebake();
         ctx.getSource().sendSuccess(()->Component.literal("Sable LOD ghosts will be re-baked on the next scan"), false);
+        return 0;
+    }
+
+    private static int sableDebug(CommandContext<CommandSourceStack> ctx) {
+        for (var line : me.cortex.voxy.client.compat.sable.SableBridge.debug()) {
+            ctx.getSource().sendSuccess(() -> Component.literal(line), false);
+        }
         return 0;
     }
 
