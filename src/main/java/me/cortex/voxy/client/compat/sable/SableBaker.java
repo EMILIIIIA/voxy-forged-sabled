@@ -703,8 +703,52 @@ final class SableBaker {
         for (final Tracked tracked : TRACKED.values()) {
             tracked.baked = false;
             tracked.pose = null;
+            tracked.tooBig = false;
+            tracked.offsetFailures = 0;
         }
         lastScanTick = -1_000_000L;
+    }
+
+    /**
+     * Bakes every structure the client currently knows, ignoring the distance gate - a diagnostic
+     * that separates "the bake pipeline is broken" from "the structure was simply too close to be
+     * baked". Returns the number of structures baked.
+     */
+    static int forceBakeNow() {
+        final Minecraft minecraft = Minecraft.getInstance();
+        if (minecraft.level == null || engine == null) {
+            return 0;
+        }
+        final ClientSubLevelContainer container;
+        try {
+            container = SubLevelContainer.getContainer(minecraft.level);
+        } catch (final Throwable t) {
+            return 0;
+        }
+        if (container == null) {
+            return 0;
+        }
+        int baked = 0;
+        for (final SubLevel raw : container.getAllSubLevels()) {
+            if (!(raw instanceof ClientSubLevel subLevel) || subLevel.isRemoved()) {
+                continue;
+            }
+            final UUID id = subLevel.getUniqueId();
+            if (id == null) {
+                continue;
+            }
+            final Tracked tracked = TRACKED.computeIfAbsent(id, Tracked::new);
+            try {
+                final Pose3dc pose = subLevel.renderPose();
+                if (pose != null && bake(subLevel, pose, tracked)) {
+                    baked++;
+                }
+            } catch (final Throwable t) {
+                Logger.error("[Voxy] Sable LOD: forced bake of " + id + " failed", t);
+            }
+        }
+        Logger.info("[Voxy] Sable LOD: forced bake of " + baked + " structure(s)");
+        return baked;
     }
 
     static void onLevelUnload() {

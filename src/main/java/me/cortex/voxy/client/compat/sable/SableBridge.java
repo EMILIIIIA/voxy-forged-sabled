@@ -138,4 +138,17 @@ public final class SableBridge {
             Logger.error("[Voxy] Failed to force a Sable rebake", t);
         }
     }
+
+    /** Diagnostic: bake every known structure once, ignoring the distance gate. */
+    public static int forceBakeNow() {
+        if (!isPresent()) {
+            return 0;
+        }
+        try {
+            return SableBaker.forceBakeNow();
+        } catch (final Throwable t) {
+            Logger.error("[Voxy] Forced Sable bake failed", t);
+            return 0;
+        }
+    }
 }

@@ -47,6 +47,8 @@ Commands:
 | `/voxy sable on` / `off` | enable/disable the bridge (stored as `sableCompat`) |
 | `/voxy sable clear` | delete every ghost and restore the terrain underneath |
 | `/voxy sable rebake` | force a re-bake on the next scan |
+| `/voxy sable bake` | diagnostic: bake every known structure once, ignoring the distance gate |
+| `/voxy sable debug` | per-structure dump: pose, bounds, plot chunk range, chosen coordinate space, validation error |
 
 Config keys in `config/voxy-config.json`:
 
