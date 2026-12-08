@@ -291,7 +291,7 @@ final class SableBaker {
         }
         // Default: comfortably inside Sable's own tracking range, so a structure that still existed
         // would certainly have been re-sent by now.
-        return Math.max(32.0, Math.min(256.0, SableServerRange.trackingRange() - 32.0));
+        return Math.max(32.0, Math.min(96.0, SableServerRange.trackingRange() - 32.0));
     }
 
     /** @return true when a bake happened (so the per-scan budget is consumed). */
