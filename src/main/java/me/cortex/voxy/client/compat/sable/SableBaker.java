@@ -222,6 +222,7 @@ final class SableBaker {
         }
 
         pruneProvenGoneGhosts(minecraft, interval);
+        auditGhosts(minecraft);
     }
 
     /**
@@ -794,6 +795,46 @@ final class SableBaker {
     private static double[] poseArray(final Pose3dc pose) {
         return new double[]{pose.position().x(), pose.position().y(), pose.position().z(),
                 pose.orientation().x(), pose.orientation().y(), pose.orientation().z(), pose.orientation().w()};
+    }
+
+    private static long lastAuditTick = -1_000_000L;
+
+    /**
+     * Periodic self-audit: how much of each ghost is still in the LOD store, how far away it is and
+     * whether it sits below the terrain surface (a buried ghost can never be seen, no matter how
+     * well the bridge works). Logged once a minute so a report can be answered without commands.
+     */
+    private static void auditGhosts(final Minecraft minecraft) {
+        if (engine == null || minecraft.level == null) {
+            return;
+        }
+        final long now = minecraft.level.getGameTime();
+        if (now - lastAuditTick < 1200) {
+            return;
+        }
+        lastAuditTick = now;
+        for (final Tracked tracked : TRACKED.values()) {
+            if (tracked.cachedBake == null) {
+                continue;
+            }
+            final long present = SableGhostRegistry.of(engine).countCellsPresent(tracked.cachedBake.cellsBySection());
+            final double[] pose = tracked.cachedPose;
+            if (pose == null || minecraft.player == null) {
+                continue;
+            }
+            final int surface = minecraft.level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE,
+                    Mth.floor(pose[0]), Mth.floor(pose[2]));
+            final double distance = Math.sqrt(Math.pow(pose[0] - minecraft.player.getX(), 2)
+                    + Math.pow(pose[1] - minecraft.player.getY(), 2)
+                    + Math.pow(pose[2] - minecraft.player.getZ(), 2));
+            Logger.info("[Voxy] Sable LOD: audit " + tracked.id + (tracked.present ? " [tracked]" : " [ghost]")
+                    + " cells=" + present + "/" + tracked.cachedBake.cellCount()
+                    + " sections=" + tracked.cachedBake.cellsBySection().size()
+                    + " dist=" + (int) distance
+                    + " y=" + String.format(java.util.Locale.ROOT, "%.0f", pose[1])
+                    + " surface=" + surface
+                    + (pose[1] < surface - 2 ? " BURIED" : ""));
+        }
     }
 
     /** Write-path probe: how many of each structure's cells are really in Voxy's store right now. */
