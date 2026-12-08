@@ -1,0 +1,124 @@
+package me.cortex.voxy.client.compat.sable;
+
+import me.cortex.voxy.client.config.VoxyConfig;
+import me.cortex.voxy.common.Logger;
+import me.cortex.voxy.common.compat.sable.SableGhostRegistry;
+import net.minecraft.client.Minecraft;
+import net.neoforged.fml.ModList;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Optional-entry point for the Sable (physics sub-level) LOD bridge.
+ *
+ * <p>This class deliberately references no Sable types: it only decides whether the bridge should
+ * run, isolates failures, and forwards to {@link SableBaker}, which is loaded on first use and only
+ * ever executed when Sable is installed. That keeps Voxy completely Sable-free when the mod is
+ * absent, without a runtime "no such class" risk.</p>
+ */
+public final class SableBridge {
+    private static Boolean present;
+    private static boolean failureLogged;
+    private static boolean disabledAfterFailure;
+    private static boolean levelLoaded;
+
+    private SableBridge() {}
+
+    public static boolean isPresent() {
+        if (present == null) {
+            boolean loaded = false;
+            try {
+                loaded = ModList.get() != null && ModList.get().isLoaded("sable");
+            } catch (final Throwable t) {
+                loaded = false;
+            }
+            present = loaded;
+            if (loaded) {
+                Logger.info("[Voxy] Sable detected - sub-level LOD bridge available (/voxy sable)");
+            }
+        }
+        return present;
+    }
+
+    public static void tick(final Minecraft minecraft) {
+        if (!isPresent() || disabledAfterFailure || !VoxyConfig.CONFIG.sableCompat) {
+            return;
+        }
+        if (minecraft.level == null) {
+            if (levelLoaded) {
+                levelLoaded = false;
+                onLevelUnload();
+            }
+            return;
+        }
+        levelLoaded = true;
+        try {
+            SableBaker.tick(minecraft);
+        } catch (final NoClassDefFoundError e) {
+            // Sable was removed at runtime, or its API moved under us: stay quiet and stand down.
+            disabledAfterFailure = true;
+            Logger.warn("[Voxy] Sable integration disabled - Sable classes are not available (" + e.getMessage() + ")");
+        } catch (final Throwable t) {
+            if (!failureLogged) {
+                failureLogged = true;
+                Logger.error("[Voxy] Sable LOD bridge failed, disabling it for this session", t);
+                disabledAfterFailure = true;
+            }
+        }
+    }
+
+    /** Called when the client leaves a world so the per-world ghost table is released. */
+    public static void onLevelUnload() {
+        if (!isPresent()) {
+            return;
+        }
+        try {
+            SableBaker.onLevelUnload();
+        } catch (final Throwable ignored) {
+        }
+        SableGhostRegistry.discardAll();
+    }
+
+    public static List<String> status() {
+        final List<String> out = new ArrayList<>();
+        if (!isPresent()) {
+            out.add("Sable: not installed (bridge inactive)");
+            return out;
+        }
+        out.add("Sable: installed, bridge " + (VoxyConfig.CONFIG.sableCompat ? "enabled" : "disabled")
+                + (disabledAfterFailure ? " (disabled after an error, check the log)" : ""));
+        out.add("bake distance: > " + VoxyConfig.CONFIG.sableBakeMinChunks + " chunks"
+                + (VoxyConfig.CONFIG.sableBakeMaxChunks > 0 ? " up to " + VoxyConfig.CONFIG.sableBakeMaxChunks + " chunks" : "")
+                + ", interval " + VoxyConfig.CONFIG.sableBakeIntervalTicks + " ticks");
+        try {
+            SableBaker.appendStatus(out);
+        } catch (final Throwable t) {
+            out.add("  (status unavailable: " + t + ")");
+        }
+        return out;
+    }
+
+    public static int clearGhosts() {
+        if (!isPresent()) {
+            return 0;
+        }
+        try {
+            return SableBaker.clearGhosts();
+        } catch (final Throwable t) {
+            Logger.error("[Voxy] Failed to clear Sable ghosts", t);
+            return 0;
+        }
+    }
+
+    public static void forceRebake() {
+        if (!isPresent()) {
+            return;
+        }
+        try {
+            SableBaker.forceRebake();
+        } catch (final Throwable t) {
+            Logger.error("[Voxy] Failed to force a Sable rebake", t);
+        }
+    }
+}

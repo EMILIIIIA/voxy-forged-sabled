@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased - Sable sub-level LOD bridge
+
+### Features
+- **Sable physics structures now render at LOD distance and survive Sable unloading them.** When Sable is
+  installed, loaded sub-levels (airships, contraptions) beyond the client render distance are voxelised
+  through Sable's own render pose and written into Voxy's LOD store, so they keep rendering far past the
+  vanilla view distance. A structure Sable stops tracking leaves its last baked form behind as a ghost
+  instead of disappearing at the horizon.
+- Terrain streaming and ghosts coexist: every ingested section re-applies the ghost voxels and records the
+  terrain underneath them, and dropping a ghost restores that terrain. The plot coordinate space is
+  auto-detected and validated against Sable's bounding box, so a wrong guess is discarded instead of
+  writing voxels into the wrong place.
+- Commands: `/voxy sable [status|on|off|clear|rebake]`. Config: `sableCompat`, `sableBakeMinChunks`,
+  `sableBakeMaxChunks`, `sableBakeIntervalTicks`, `sableMaxBakesPerScan`, `sableMaxBlocksPerShip`.
+- The bridge is a soft dependency: it is loaded reflectively and stays completely inert when Sable is not
+  installed, and it disables itself (with a log line) if Sable's API does not match.
+
 ## 1.1.1 — 2026-11-20
 
 ### Fixes

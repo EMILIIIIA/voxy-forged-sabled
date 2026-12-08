@@ -39,6 +39,16 @@ versionRange="[0.102.0,)"
 ordering="BEFORE"
 side="BOTH"
 
+# Optional: Sable physics sub-levels. When present, Voxy bakes loaded sub-levels into its LOD
+# storage so airships keep rendering (and stay visible after Sable unloads them) far past the
+# normal view distance. See me.cortex.voxy.client.compat.sable.
+[[dependencies.voxy]]
+modId="sable"
+type="optional"
+versionRange="[2.0.0,)"
+ordering="AFTER"
+side="BOTH"
+
 [[mixins]]
 config="client.voxy.mixins.json"
 

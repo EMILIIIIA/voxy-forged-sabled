@@ -1,0 +1,602 @@
+package me.cortex.voxy.client.compat.sable;
+
+import dev.ryanhcode.sable.api.sublevel.ClientSubLevelContainer;
+import dev.ryanhcode.sable.api.sublevel.SubLevelContainer;
+import dev.ryanhcode.sable.companion.math.BoundingBox3dc;
+import dev.ryanhcode.sable.companion.math.Pose3dc;
+import dev.ryanhcode.sable.sublevel.ClientSubLevel;
+import dev.ryanhcode.sable.sublevel.SubLevel;
+import dev.ryanhcode.sable.sublevel.plot.LevelPlot;
+import dev.ryanhcode.sable.sublevel.plot.PlotChunkHolder;
+import me.cortex.voxy.client.config.VoxyConfig;
+import me.cortex.voxy.common.Logger;
+import me.cortex.voxy.common.compat.sable.SableGhostRegistry;
+import me.cortex.voxy.common.world.WorldEngine;
+import me.cortex.voxy.common.world.other.Mapper;
+import me.cortex.voxy.commonImpl.WorldIdentifier;
+import net.minecraft.client.Minecraft;
+import net.minecraft.core.Holder;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.util.Mth;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.Biomes;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
+import org.joml.Vector3d;
+
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+/**
+ * Bakes Sable physics sub-levels into Voxy's LOD store.
+ *
+ * <p>Every bake converts the structure's plot chunks into world-space voxels (using Sable's
+ * {@link Pose3dc}, the same transform its own renderer uses) and hands them to
+ * {@link SableGhostRegistry}, which owns the Voxy-side bookkeeping. Once baked, the structure is
+ * ordinary Voxy geometry: it renders far past the normal view distance, it is stored in Voxy's
+ * world DB, and - the point of the exercise - it stays visible after Sable stops tracking or
+ * unloads it.</p>
+ *
+ * <p>Loaded with {@code Class.forName} semantics: only touched from {@link SableBridge} when Sable
+ * is actually installed, so Voxy keeps loading on installs without it.</p>
+ */
+final class SableBaker {
+    /** Per-structure state, only on the client thread. */
+    private static final Map<UUID, Tracked> TRACKED = new HashMap<>();
+    private static final Vector3d TMP = new Vector3d();
+    private static final Vector3d[] CORNERS = new Vector3d[8];
+
+    static {
+        for (int i = 0; i < CORNERS.length; i++) {
+            CORNERS[i] = new Vector3d();
+        }
+    }
+
+    private static WorldEngine engine;
+    private static int biomeId = -1;
+    private static long lastScanTick = -1_000_000L;
+    private static int cursor;
+    private static boolean warnedNoPlot;
+
+    private SableBaker() {}
+
+    private static final class Tracked {
+        final UUID id;
+        double[] pose;
+        boolean baked;
+        boolean present = true;
+        int missingScans;
+        double offsetX;
+        double offsetY;
+        double offsetZ;
+        boolean offsetKnown;
+        boolean tooBig;
+        int offsetFailures;
+        double lastError;
+        int bakes;
+
+        Tracked(final UUID id) {
+            this.id = id;
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Tick
+    // ---------------------------------------------------------------------------------------------
+
+    static void tick(final Minecraft minecraft) {
+        if (minecraft.level == null) {
+            return;
+        }
+        ClientSubLevelContainer container;
+        try {
+            container = SubLevelContainer.getContainer(minecraft.level);
+        } catch (final Throwable t) {
+            container = null;
+        }
+        final WorldEngine currentEngine = WorldIdentifier.ofEngineNullable(minecraft.level);
+        if (currentEngine != engine) {
+            // Dimension change / world switch: the previous ghost table belongs to the old engine.
+            TRACKED.clear();
+            engine = currentEngine;
+            biomeId = -1;
+        }
+        if (container == null || engine == null) {
+            return;
+        }
+
+        final long gameTime = minecraft.level.getGameTime();
+        final int interval = Math.max(1, VoxyConfig.CONFIG.sableBakeIntervalTicks);
+        if (gameTime - lastScanTick < interval) {
+            return;
+        }
+        lastScanTick = gameTime;
+
+        final List<? extends SubLevel> subLevels = container.getAllSubLevels();
+        final Set<UUID> seen = new HashSet<>(subLevels.size());
+        int bakesThisScan = 0;
+        final int maxBakes = Math.max(1, VoxyConfig.CONFIG.sableMaxBakesPerScan);
+
+        // Round-robin so one huge fleet cannot starve the others.
+        final int start = subLevels.isEmpty() ? 0 : Math.floorMod(cursor++, subLevels.size());
+        for (int i = 0; i < subLevels.size(); i++) {
+            final SubLevel raw = subLevels.get((start + i) % subLevels.size());
+            if (!(raw instanceof ClientSubLevel subLevel) || subLevel.isRemoved()) {
+                continue;
+            }
+            final UUID id = subLevel.getUniqueId();
+            if (id == null) {
+                continue;
+            }
+            seen.add(id);
+            final Tracked tracked = TRACKED.computeIfAbsent(id, Tracked::new);
+            tracked.present = true;
+            tracked.missingScans = 0;
+
+            final Pose3dc pose = subLevel.renderPose();
+            if (pose == null) {
+                continue;
+            }
+            final double distance = horizontalDistanceSq(minecraft, pose);
+            final double minChunks = effectiveMinChunks(minecraft);
+            final double minDistance = minChunks * 16.0;
+            final double maxDistance = VoxyConfig.CONFIG.sableBakeMaxChunks > 0
+                    ? (double) VoxyConfig.CONFIG.sableBakeMaxChunks * 16.0
+                    : Double.MAX_VALUE;
+
+            final boolean shouldBake = distance >= minDistance * minDistance && distance <= maxDistance * maxDistance;
+            if (!shouldBake) {
+                // Two chunks of hysteresis so a structure hovering on the boundary is not
+                // baked/dropped/baked every scan.
+                final double dropDistance = Math.max(1.0, minChunks - 2.0) * 16.0;
+                if (tracked.baked && distance < dropDistance * dropDistance) {
+                    // Sable renders it normally at this range: drop the ghost so the two never
+                    // overlap. It is re-baked as soon as it leaves the near field again.
+                    SableGhostRegistry.of(engine).dropShip(id);
+                    tracked.baked = false;
+                }
+                continue;
+            }
+            if (tracked.tooBig) {
+                continue;
+            }
+            if (bakesThisScan >= maxBakes) {
+                continue;
+            }
+            if (tracked.baked && !poseChanged(tracked.pose, pose)) {
+                continue;
+            }
+            if (bake(subLevel, pose, tracked)) {
+                bakesThisScan++;
+            }
+        }
+
+        // Structures Sable no longer tracks keep their ghost, exactly as requested: mark them stale
+        // (and stop refreshing) instead of deleting them.
+        for (final Tracked tracked : TRACKED.values()) {
+            if (seen.contains(tracked.id) || !tracked.present) {
+                continue;
+            }
+            tracked.missingScans++;
+            if (tracked.missingScans >= Math.max(2, 200 / interval)) {
+                SableGhostRegistry.of(engine).markRemoved(tracked.id);
+                tracked.present = false;
+                Logger.info("[Voxy] Sable structure " + tracked.id + " is no longer tracked - its LOD stays as a ghost");
+            }
+        }
+    }
+
+    private static double effectiveMinChunks(final Minecraft minecraft) {
+        final int configured = VoxyConfig.CONFIG.sableBakeMinChunks;
+        if (configured > 0) {
+            return configured;
+        }
+        // Sable's own renderer draws sub-levels inside the client render distance, so that is also
+        // the hand-over point: closer than this Sable draws the real thing, farther Voxy draws the
+        // baked ghost.
+        return Math.max(2, minecraft.options.getEffectiveRenderDistance() + 1);
+    }
+
+    private static double horizontalDistanceSq(final Minecraft minecraft, final Pose3dc pose) {
+        if (minecraft.player == null) {
+            return Double.MAX_VALUE;
+        }
+        final double dx = pose.position().x() - minecraft.player.getX();
+        final double dy = pose.position().y() - minecraft.player.getY();
+        final double dz = pose.position().z() - minecraft.player.getZ();
+        return dx * dx + dy * dy + dz * dz;
+    }
+
+    private static boolean poseChanged(final double[] previous, final Pose3dc pose) {
+        if (previous == null) {
+            return true;
+        }
+        final double dx = previous[0] - pose.position().x();
+        final double dy = previous[1] - pose.position().y();
+        final double dz = previous[2] - pose.position().z();
+        // 1 block of movement: anything smaller is invisible at LOD range, rebaking it is wasted work.
+        if (dx * dx + dy * dy + dz * dz > 1.0) {
+            return true;
+        }
+        if (previous.length >= 8) {
+            final double dot = Math.abs(previous[3] * pose.orientation().x()
+                    + previous[4] * pose.orientation().y()
+                    + previous[5] * pose.orientation().z()
+                    + previous[6] * pose.orientation().w());
+            // dot ~ 1 means no rotation; 0.9995 is roughly 3.6 degrees.
+            return dot < 0.9995;
+        }
+        return true;
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Bake
+    // ---------------------------------------------------------------------------------------------
+
+    private static boolean bake(final ClientSubLevel subLevel, final Pose3dc pose, final Tracked tracked) {
+        final LevelPlot plot = subLevel.getPlot();
+        if (plot == null) {
+            if (!warnedNoPlot) {
+                warnedNoPlot = true;
+                Logger.warn("[Voxy] Sable sub-level has no plot, skipping LOD bake");
+            }
+            return false;
+        }
+        final Mapper mapper = engine.getMapper();
+        final int biome = resolveBiomeId(mapper);
+        final SableGhostRegistry.ShipBakeBuilder builder = new SableGhostRegistry.ShipBakeBuilder();
+
+        if (!tracked.offsetKnown) {
+            resolvePlotOffset(plot, pose, subLevel.boundingBox(), tracked);
+        }
+
+        final int maxBlocks = Math.max(1024, VoxyConfig.CONFIG.sableMaxBlocksPerShip);
+        final long start = System.nanoTime();
+        final BakeCursor cursor = new BakeCursor(builder, mapper, biome, pose, tracked, maxBlocks);
+
+        chunkLoop:
+        for (final PlotChunkHolder holder : plot.getLoadedChunks()) {
+            final LevelChunk chunk;
+            try {
+                chunk = holder.getChunk();
+            } catch (final Throwable t) {
+                continue;
+            }
+            if (chunk == null) {
+                continue;
+            }
+            try {
+                if (!bakeChunk(chunk, cursor)) {
+                    break chunkLoop;
+                }
+            } catch (final Throwable t) {
+                Logger.warn("[Voxy] Sable LOD: could not read a plot chunk (" + t + ")");
+            }
+        }
+
+        final int blocks = cursor.blocks;
+        final boolean overflow = cursor.overflow;
+
+        if (overflow) {
+            tracked.tooBig = true;
+            Logger.warn("[Voxy] Sable structure " + tracked.id + " exceeds sableMaxBlocksPerShip ("
+                    + maxBlocks + ") - LOD bake skipped. Raise the limit in voxy-config.json.");
+            return false;
+        }
+        if (blocks == 0) {
+            return false;
+        }
+        if (!validateBounds(subLevel, cursor, tracked)) {
+            return false;
+        }
+
+        final SableGhostRegistry.ShipBake bake = builder.build();
+        SableGhostRegistry.of(engine).setShipBlocks(tracked.id, bake, poseArray(pose), true);
+        tracked.pose = poseArray(pose);
+        tracked.baked = true;
+        tracked.bakes++;
+        if (tracked.bakes == 1 || tracked.bakes % 50 == 0) {
+            Logger.info("[Voxy] Sable LOD: baked " + blocks + " blocks of " + tracked.id
+                    + " into " + bake.cellsBySection().size() + " sections in "
+                    + ((System.nanoTime() - start) / 1_000_000) + " ms");
+        }
+        return true;
+    }
+
+    /**
+     * Safety net for the plot-coordinate-space guess: the baked voxels must land on the structure's
+     * real, Sable-provided bounding box. A mismatch means the pose was applied in the wrong space;
+     * the bake is thrown away (nothing is written to the LOD store) and the other candidate offset is
+     * tried next scan.
+     */
+    private static boolean validateBounds(final ClientSubLevel subLevel, final BakeCursor cursor, final Tracked tracked) {
+        final double spanX = cursor.maxX - cursor.minX + 1.0;
+        final double spanY = cursor.maxY - cursor.minY + 1.0;
+        final double spanZ = cursor.maxZ - cursor.minZ + 1.0;
+        final double centerX = cursor.minX + spanX * 0.5;
+        final double centerY = cursor.minY + spanY * 0.5;
+        final double centerZ = cursor.minZ + spanZ * 0.5;
+
+        boolean invalid = spanX > 8192 || spanY > 8192 || spanZ > 8192;
+        final BoundingBox3dc bounds = subLevel.boundingBox();
+        if (!invalid && bounds != null) {
+            final Vector3d expected = bounds.center(new Vector3d());
+            final double dx = centerX - expected.x;
+            final double dy = centerY - expected.y;
+            final double dz = centerZ - expected.z;
+            final double error = Math.sqrt(dx * dx + dy * dy + dz * dz);
+            final double tolerance = Math.max(48.0,
+                    Math.max(bounds.width(), Math.max(bounds.height(), bounds.width())) * 1.5 + 16.0);
+            invalid = error > tolerance;
+            if (invalid) {
+                tracked.lastError = error;
+            }
+        }
+        if (!invalid) {
+            return true;
+        }
+        tracked.offsetFailures++;
+        if (tracked.offsetFailures >= 3) {
+            tracked.tooBig = true;
+            Logger.error("[Voxy] Sable LOD: giving up on structure " + tracked.id
+                    + " - baked voxels do not line up with its bounding box (transform mismatch)");
+            return false;
+        }
+        // Flip the candidate offset and let the next scan try again.
+        tracked.offsetX = -tracked.offsetX;
+        tracked.offsetZ = -tracked.offsetZ;
+        tracked.offsetKnown = true;
+        Logger.warn("[Voxy] Sable LOD: structure " + tracked.id + " baked to the wrong place ("
+                + String.format(java.util.Locale.ROOT, "%.1f", tracked.lastError)
+                + " blocks off) - retrying with the flipped plot offset");
+        return false;
+    }
+
+    /** Shared mutable state for one structure bake, so the per-chunk work stays allocation free. */
+    private static final class BakeCursor {        final SableGhostRegistry.ShipBakeBuilder builder;
+        final Mapper mapper;
+        final int biomeId;
+        final Pose3dc pose;
+        final Tracked tracked;
+        final int maxBlocks;
+        int blocks;
+        boolean overflow;
+        int minX = Integer.MAX_VALUE;
+        int minY = Integer.MAX_VALUE;
+        int minZ = Integer.MAX_VALUE;
+        int maxX = Integer.MIN_VALUE;
+        int maxY = Integer.MIN_VALUE;
+        int maxZ = Integer.MIN_VALUE;
+
+        BakeCursor(final SableGhostRegistry.ShipBakeBuilder builder, final Mapper mapper, final int biomeId,
+                   final Pose3dc pose, final Tracked tracked, final int maxBlocks) {
+            this.builder = builder;
+            this.mapper = mapper;
+            this.biomeId = biomeId;
+            this.pose = pose;
+            this.tracked = tracked;
+            this.maxBlocks = maxBlocks;
+        }
+
+        void track(final int x, final int y, final int z) {
+            if (x < this.minX) this.minX = x;
+            if (y < this.minY) this.minY = y;
+            if (z < this.minZ) this.minZ = z;
+            if (x > this.maxX) this.maxX = x;
+            if (y > this.maxY) this.maxY = y;
+            if (z > this.maxZ) this.maxZ = z;
+        }
+    }
+
+    /** @return {@code false} when the structure is larger than the configured block budget. */
+    private static boolean bakeChunk(final LevelChunk chunk, final BakeCursor cursor) {
+        final LevelChunkSection[] sections = chunk.getSections();
+        final int minSection = chunk.getLevel().getMinSection();
+        final int chunkBlockX = chunk.getPos().x << 4;
+        final int chunkBlockZ = chunk.getPos().z << 4;
+
+        for (int sectionIndex = 0; sectionIndex < sections.length; sectionIndex++) {
+            final LevelChunkSection section = sections[sectionIndex];
+            if (section == null || section.hasOnlyAir()) {
+                continue;
+            }
+            final int sectionY = (minSection + sectionIndex) << 4;
+            for (int y = 0; y < 16; y++) {
+                for (int z = 0; z < 16; z++) {
+                    for (int x = 0; x < 16; x++) {
+                        final BlockState state = section.getBlockState(x, y, z);
+                        if (state.isAir()) {
+                            continue;
+                        }
+                        if (++cursor.blocks > cursor.maxBlocks) {
+                            cursor.overflow = true;
+                            return false;
+                        }
+                        emitBlock(cursor, chunkBlockX + x, sectionY + y, chunkBlockZ + z,
+                                cursor.mapper.getIdForBlockState(state));
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    private static void emitBlock(final BakeCursor cursor, final int blockX, final int blockY, final int blockZ,
+                                  final int blockId) {
+        final SableGhostRegistry.ShipBakeBuilder builder = cursor.builder;
+        final Mapper mapper = cursor.mapper;
+        final int biomeId = cursor.biomeId;
+        final Pose3dc pose = cursor.pose;
+        final Tracked tracked = cursor.tracked;
+        final double ox = tracked.offsetX;
+        final double oy = tracked.offsetY;
+        final double oz = tracked.offsetZ;
+
+        // Transform the block's eight corners so rotated structures do not fall apart into gaps.
+        int i = 0;
+        for (int dx = 0; dx < 2; dx++) {
+            for (int dy = 0; dy < 2; dy++) {
+                for (int dz = 0; dz < 2; dz++) {
+                    TMP.set(blockX + ox + dx, blockY + oy + dy, blockZ + oz + dz);
+                    pose.transformPosition(TMP, CORNERS[i++]);
+                }
+            }
+        }
+        double minX = Double.MAX_VALUE, minY = Double.MAX_VALUE, minZ = Double.MAX_VALUE;
+        double maxX = -Double.MAX_VALUE, maxY = -Double.MAX_VALUE, maxZ = -Double.MAX_VALUE;
+        for (final Vector3d corner : CORNERS) {
+            minX = Math.min(minX, corner.x);
+            minY = Math.min(minY, corner.y);
+            minZ = Math.min(minZ, corner.z);
+            maxX = Math.max(maxX, corner.x);
+            maxY = Math.max(maxY, corner.y);
+            maxZ = Math.max(maxZ, corner.z);
+        }
+
+        final int x0 = Mth.floor(minX);
+        final int y0 = Mth.floor(minY);
+        final int z0 = Mth.floor(minZ);
+        final int x1 = Mth.floor(maxX - 1.0E-7);
+        final int y1 = Mth.floor(maxY - 1.0E-7);
+        final int z1 = Mth.floor(maxZ - 1.0E-7);
+        final long volume = (long) (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1);
+        cursor.track(x0, y0, z0);
+        cursor.track(x1, y1, z1);
+        if (volume <= 1) {
+            builder.add(x0, y0, z0, blockId, biomeId);
+        } else if (volume <= 8) {
+            for (int x = x0; x <= x1; x++) {
+                for (int y = y0; y <= y1; y++) {
+                    for (int z = z0; z <= z1; z++) {
+                        builder.add(x, y, z, blockId, biomeId);
+                    }
+                }
+            }
+        } else {
+            // Huge or heavily rotated block: a single voxel is plenty at LOD range.
+            builder.add(Mth.floor((minX + maxX) * 0.5), Mth.floor((minY + maxY) * 0.5),
+                    Mth.floor((minZ + maxZ) * 0.5), blockId, biomeId);
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Plot coordinate space detection
+    // ---------------------------------------------------------------------------------------------
+
+    /**
+     * Sable's plot levels live on a huge chunk grid, and whether the pose expects plot-global or
+     * plot-local block coordinates depends on internals we cannot see from the API. Both candidates
+     * are cheap to test: transform the plot's bounding box both ways and keep the one that lands on
+     * the structure's real (already known, world-space) bounding box.
+     */
+    private static void resolvePlotOffset(final LevelPlot plot, final Pose3dc pose,
+                                          final BoundingBox3dc worldBounds, final Tracked tracked) {
+        tracked.offsetKnown = true;
+        if (worldBounds == null) {
+            return;
+        }
+        final ChunkPos min = plot.getChunkMin();
+        final ChunkPos max = plot.getChunkMax();
+        if (min == null) {
+            return;
+        }
+        final int maxX = max == null ? min.x : max.x;
+        final int maxZ = max == null ? min.z : max.z;
+        final double centerX = ((min.getMinBlockX() + (maxX << 4) + 15) * 0.5);
+        final double centerZ = ((min.getMinBlockZ() + (maxZ << 4) + 15) * 0.5);
+        final Vector3d boundsCenter = worldBounds.center(new Vector3d());
+
+        final double globalError = horizontalError(pose, centerX, centerZ, 0.0, 0.0, boundsCenter);
+        final double localError = horizontalError(pose, centerX, centerZ,
+                -min.getMinBlockX(), -min.getMinBlockZ(), boundsCenter);
+
+        if (localError < globalError) {
+            tracked.offsetX = -min.getMinBlockX();
+            tracked.offsetY = 0.0;
+            tracked.offsetZ = -min.getMinBlockZ();
+            Logger.info("[Voxy] Sable LOD: plot at " + min + " uses plot-local block coordinates");
+        } else {
+            tracked.offsetX = 0.0;
+            tracked.offsetY = 0.0;
+            tracked.offsetZ = 0.0;
+        }
+    }
+
+    private static double horizontalError(final Pose3dc pose, final double x, final double z,
+                                          final double offsetX, final double offsetZ,
+                                          final Vector3d expected) {
+        TMP.set(x + offsetX, 0.0, z + offsetZ);
+        final Vector3d world = pose.transformPosition(TMP, new Vector3d());
+        final double dx = world.x - expected.x;
+        final double dz = world.z - expected.z;
+        return Math.sqrt(dx * dx + dz * dz);
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Misc
+    // ---------------------------------------------------------------------------------------------
+
+    private static int resolveBiomeId(final Mapper mapper) {
+        if (biomeId >= 0) {
+            return biomeId;
+        }
+        int id = 0;
+        try {
+            final Minecraft minecraft = Minecraft.getInstance();
+            if (minecraft.level != null) {
+                final Holder<Biome> plains = minecraft.level.registryAccess()
+                        .registryOrThrow(Registries.BIOME)
+                        .getHolderOrThrow(Biomes.PLAINS);
+                id = mapper.getIdForBiome(plains);
+            }
+        } catch (final Throwable t) {
+            id = 0;
+        }
+        biomeId = id;
+        return id;
+    }
+
+    private static double[] poseArray(final Pose3dc pose) {
+        return new double[]{pose.position().x(), pose.position().y(), pose.position().z(),
+                pose.orientation().x(), pose.orientation().y(), pose.orientation().z(), pose.orientation().w()};
+    }
+
+    static void appendStatus(final List<String> out) {
+        out.add("tracked structures: " + TRACKED.size() + " (client side)");
+        if (engine != null) {
+            out.addAll(SableGhostRegistry.of(engine).describe());
+        }
+    }
+
+    static int clearGhosts() {
+        final int sections = engine == null ? 0 : SableGhostRegistry.of(engine).sectionCount();
+        if (engine != null) {
+            SableGhostRegistry.of(engine).clear();
+        }
+        for (final Tracked tracked : TRACKED.values()) {
+            tracked.baked = false;
+        }
+        return sections;
+    }
+
+    static void forceRebake() {
+        for (final Tracked tracked : TRACKED.values()) {
+            tracked.baked = false;
+            tracked.pose = null;
+        }
+        lastScanTick = -1_000_000L;
+    }
+
+    static void onLevelUnload() {
+        TRACKED.clear();
+        engine = null;
+        biomeId = -1;
+        lastScanTick = -1_000_000L;
+    }
+}

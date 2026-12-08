@@ -86,11 +86,17 @@ public class VoxyCommands {
                         .executes(VoxyCommands::toggleWaterFix)
                         .then(Commands.literal("on").executes(ctx->setWaterFix(ctx, true)))
                         .then(Commands.literal("off").executes(ctx->setWaterFix(ctx, false))))
+                .then(Commands.literal("sable")
+                        .executes(VoxyCommands::sableStatus)
+                        .then(Commands.literal("status").executes(VoxyCommands::sableStatus))
+                        .then(Commands.literal("on").executes(ctx->setSableCompat(ctx, true)))
+                        .then(Commands.literal("off").executes(ctx->setSableCompat(ctx, false)))
+                        .then(Commands.literal("clear").executes(VoxyCommands::sableClear))
+                        .then(Commands.literal("rebake").executes(VoxyCommands::sableRebake)))
                 .then(imports);
     }
 
-    private static int toggleColorFix(CommandContext<CommandSourceStack> ctx) {
-        return setColorFix(ctx, !VoxyConfig.CONFIG.colorFix);
+    private static int toggleColorFix(CommandContext<CommandSourceStack> ctx) {        return setColorFix(ctx, !VoxyConfig.CONFIG.colorFix);
     }
 
     private static int setColorFix(CommandContext<CommandSourceStack> ctx, boolean on) {
@@ -116,6 +122,34 @@ public class VoxyCommands {
     private static int setWaterFix(CommandContext<CommandSourceStack> ctx, boolean on) {
         VoxyConfig.CONFIG.waterFix = on;
         ctx.getSource().sendSuccess(()->Component.literal("Voxy LOD water-surface fix " + (on ? "ENABLED (one sea height at every LOD level)" : "DISABLED (per-level water height step)")), false);
+        return 0;
+    }
+
+    // --- Sable (physics sub-level) LOD bridge ------------------------------------------------
+
+    private static int sableStatus(CommandContext<CommandSourceStack> ctx) {
+        for (var line : me.cortex.voxy.client.compat.sable.SableBridge.status()) {
+            ctx.getSource().sendSuccess(() -> Component.literal(line), false);
+        }
+        return 0;
+    }
+
+    private static int setSableCompat(CommandContext<CommandSourceStack> ctx, boolean on) {
+        VoxyConfig.CONFIG.sableCompat = on;
+        VoxyConfig.CONFIG.save();
+        ctx.getSource().sendSuccess(()->Component.literal("Sable sub-level LOD bridge " + (on ? "ENABLED" : "DISABLED")), false);
+        return 0;
+    }
+
+    private static int sableClear(CommandContext<CommandSourceStack> ctx) {
+        var sections = me.cortex.voxy.client.compat.sable.SableBridge.clearGhosts();
+        ctx.getSource().sendSuccess(()->Component.literal("Cleared Sable LOD ghosts (" + sections + " sections restored to terrain)"), false);
+        return 0;
+    }
+
+    private static int sableRebake(CommandContext<CommandSourceStack> ctx) {
+        me.cortex.voxy.client.compat.sable.SableBridge.forceRebake();
+        ctx.getSource().sendSuccess(()->Component.literal("Sable LOD ghosts will be re-baked on the next scan"), false);
         return 0;
     }
 

@@ -116,6 +116,25 @@ public class VoxyConfig {
     // Only start new chunks while the server's average tick time is below this (milliseconds).
     public int distantGenMaxMspt = 45;
 
+    // --- Sable (physics sub-level) LOD bridge -------------------------------------------------
+    // Bakes loaded Sable structures into Voxy's LOD storage, so airships keep rendering far past
+    // the vanilla view distance and stay visible after Sable stops tracking / unloads them.
+    // Only active when the Sable mod is installed; see me.cortex.voxy.client.compat.sable.
+    public boolean sableCompat = true;
+    // Structures closer than this are left to Sable's own renderer (no ghost, no double drawing);
+    // farther than this they are baked into Voxy. 0 = automatic: the client render distance, which
+    // is also where Sable's own renderer stops drawing sub-levels.
+    public int sableBakeMinChunks = 0;
+    // 0 = no upper bound (bake everything Sable still tracks). Otherwise the bake stops here and
+    // lets the previously baked ghost stand in.
+    public int sableBakeMaxChunks = 0;
+    // How often structures are re-baked (and their pose re-checked), in ticks.
+    public int sableBakeIntervalTicks = 20;
+    // Maximum number of structures re-baked per scan, so a large fleet cannot stall the client.
+    public int sableMaxBakesPerScan = 2;
+    // Safety valve: skip (and warn about) structures bigger than this many blocks.
+    public int sableMaxBlocksPerShip = 200000;
+
     private static VoxyConfig loadOrCreate() {
         if (VoxyCommon.isAvailable()) {
             var path = getConfigPath();
@@ -186,6 +205,11 @@ public class VoxyConfig {
         this.fogStartPercent = Math.clamp(this.fogStartPercent, 0, 95);
         this.caveFogDistance = Math.clamp(this.caveFogDistance, 8, 256);
         this.cloudDistance = Math.clamp(this.cloudDistance, 0, MAX_CLOUD_DISTANCE);
+        this.sableBakeMinChunks = Math.clamp(this.sableBakeMinChunks, 0, 512);
+        this.sableBakeMaxChunks = Math.clamp(this.sableBakeMaxChunks, 0, 4096);
+        this.sableBakeIntervalTicks = Math.clamp(this.sableBakeIntervalTicks, 1, 600);
+        this.sableMaxBakesPerScan = Math.clamp(this.sableMaxBakesPerScan, 1, 64);
+        this.sableMaxBlocksPerShip = Math.clamp(this.sableMaxBlocksPerShip, 1024, 4_000_000);
     }
 
     public int getLodRenderDistanceBlocks() {

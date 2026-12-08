@@ -68,6 +68,12 @@ public class VoxyClient {
         }
     }
 
+    /** Drives the optional Sable sub-level LOD bridge (a no-op without Sable). */
+    @SubscribeEvent
+    public static void onClientTick(final net.neoforged.neoforge.client.event.ClientTickEvent.Post event) {
+        me.cortex.voxy.client.compat.sable.SableBridge.tick(Minecraft.getInstance());
+    }
+
     // Note: FREX flawless frames integration disabled on NeoForge
     // (Fabric-specific entrypoint mechanism not available)
 

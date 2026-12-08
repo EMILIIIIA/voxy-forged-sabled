@@ -24,6 +24,46 @@ The original Voxy mod is licensed under **All Rights Reserved** by MCRcortex. Th
 
 **Voxy** is a Level-of-Detail (LOD) rendering mod for Minecraft that extends your view distance far beyond vanilla limits by rendering distant terrain at lower detail levels.
 
+## Sable physics structures at LOD distance (optional)
+
+With [Sable](https://modrinth.com/mod/sable) installed, Voxy can bake its physics sub-levels (airships,
+contraptions) into the LOD store and draw them far past the vanilla view distance:
+
+- **Far rendering.** Structures beyond the client render distance are voxelised (through Sable's own render
+  pose, so they keep their rotation) and written into Voxy's world storage as ordinary LOD data.
+- **No popping at the horizon.** When Sable unloads or stops tracking a structure, its last baked form stays
+  in the LOD store as a *ghost*, so a ship you saw a moment ago does not vanish when it leaves Sable's range.
+- **Terrain keeps streaming underneath.** Every terrain section Voxy ingests re-applies the ghost voxels and
+  remembers the terrain underneath them, so walking up to a ghost does not punch holes in the world, and
+  dropping the ghost puts the real terrain back.
+- **No double drawing.** Structures inside the render distance are left to Sable's renderer; the ghost takes
+  over only beyond it (`sableBakeMinChunks`).
+
+Commands:
+
+| Command | Effect |
+|:--|:--|
+| `/voxy sable` | status: tracked structures, ghost sections, write and terrain-merge counters |
+| `/voxy sable on` / `off` | enable/disable the bridge (stored as `sableCompat`) |
+| `/voxy sable clear` | delete every ghost and restore the terrain underneath |
+| `/voxy sable rebake` | force a re-bake on the next scan |
+
+Config keys in `config/voxy-config.json`:
+
+| Key | Default | Meaning |
+|:--|:--|:--|
+| `sableCompat` | `true` | master switch for the bridge |
+| `sableBakeMinChunks` | `0` | `0` = automatic (client render distance + 1); closer structures are drawn by Sable |
+| `sableBakeMaxChunks` | `0` | `0` = no upper bound; beyond this the previous ghost stands in |
+| `sableBakeIntervalTicks` | `20` | how often poses are checked / structures re-baked |
+| `sableMaxBakesPerScan` | `2` | bake budget per scan, so a big fleet cannot stall the client |
+| `sableMaxBlocksPerShip` | `200000` | structures above this are skipped with a warning |
+
+How far a ghost can be baked depends on what the client actually receives: Sable only syncs sub-levels
+inside its `sub_level_tracking_range` (server side, `config/sable-common.toml`, default `320` blocks). Raise
+that (and, on a dedicated server, keep the client and server configuration in sync) to feed the LOD farther
+out.
+
 ## Screenshots
 
 This port includes rendering fixes on top of the base NeoForge port. Each is toggleable in-game for comparison.

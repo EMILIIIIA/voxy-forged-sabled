@@ -4,6 +4,7 @@ import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.common.compat.LittleTilesLodCompat;
+import me.cortex.voxy.common.compat.sable.SableGhostRegistry;
 import me.cortex.voxy.common.thread.Service;
 import me.cortex.voxy.common.thread.ServiceManager;
 import me.cortex.voxy.common.voxelization.ILightingSupplier;
@@ -44,7 +45,13 @@ public class VoxelIngestService {
         var vs = SECTION_CACHE.get().setPosition(task.cx, task.cy, task.cz);
 
         if (section.hasOnlyAir() && task.blockLight==null && task.skyLight==null) {//If the chunk section has lighting data, propagate it
-            WorldUpdater.insertUpdate(task.world, vs.zero());
+            vs.zero();
+            //Sable sub-level ghosts own their cells: even a fully air terrain section must keep them.
+            SableGhostRegistry.mergeIncoming(task.world, vs);
+            if (vs.lvl0NonAirCount != 0) {
+                WorldConversionFactory.mipSection(vs, task.world.getMapper());
+            }
+            WorldUpdater.insertUpdate(task.world, vs);
         } else {
             VoxelizedSection csec = WorldConversionFactory.convert(
                     SECTION_CACHE.get(),
@@ -54,6 +61,8 @@ public class VoxelIngestService {
                     getLightingSupplier(task),
                     task.tileOverrides()
             );
+            //Re-apply any Sable sub-level structure baked into this section, remembering the terrain underneath it
+            SableGhostRegistry.mergeIncoming(task.world, csec);
             WorldConversionFactory.mipSection(csec, task.world.getMapper());
             WorldUpdater.insertUpdate(task.world, csec);
         }

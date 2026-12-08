@@ -1,0 +1,492 @@
+package me.cortex.voxy.common.compat.sable;
+
+import it.unimi.dsi.fastutil.longs.Long2LongMap;
+import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
+import me.cortex.voxy.common.Logger;
+import me.cortex.voxy.common.voxelization.VoxelizedSection;
+import me.cortex.voxy.common.voxelization.WorldConversionFactory;
+import me.cortex.voxy.common.world.WorldEngine;
+import me.cortex.voxy.common.world.WorldSection;
+import me.cortex.voxy.common.world.WorldUpdater;
+import me.cortex.voxy.common.world.other.Mapper;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * Keeps "ghost" voxels in Voxy's LOD store for Sable physics sub-levels (airships/contraptions).
+ *
+ * <p>Voxy has no notion of moving structures: its storage is terrain-shaped, one 16&sup3; section at a
+ * time, and anything ingested into a section is expected to stay there. Sable structures move, and
+ * Sable stops rendering/tracking them past its own sub-level render/tracking distance, so they
+ * disappear from the LOD horizon. This registry bridges the two:</p>
+ *
+ * <ul>
+ *   <li><b>Bake:</b> a sub-level's blocks are written into the sections it currently occupies
+ *       ({@link #setShipBlocks}). Because they live in Voxy's own storage, they are rendered by the
+ *       normal LOD pipeline and survive Sable unloading the structure.</li>
+ *   <li><b>Co-existence:</b> {@link #mergeIncoming} is called for every terrain section Voxy ingests.
+ *       Ghost cells are merged into the incoming data and the terrain value underneath them is
+ *       remembered ({@code baseline}), so terrain keeps streaming in and the structure does not get
+ *       erased when the player walks up to it.</li>
+ *   <li><b>Move/remove:</b> {@link #setShipBlocks} diffs the new cell set against the old one and
+ *       rebuilds only the sections that changed, restoring the remembered baseline for cells the
+ *       structure no longer covers.</li>
+ * </ul>
+ *
+ * <p>Everything here is plain Voxy data - no Sable types - so the class loads and is inert whether
+ * or not Sable is installed. The Sable-facing half lives in
+ * {@code me.cortex.voxy.client.compat.sable}.</p>
+ */
+public final class SableGhostRegistry {
+    private static final Map<WorldEngine, SableGhostRegistry> REGISTRIES = new ConcurrentHashMap<>();
+
+    /** Level-0 section volume, see {@link VoxelizedSection}. */
+    private static final int LEVEL0_VOLUME = 16 * 16 * 16;
+    /** Size of a full {@link VoxelizedSection} (level 0 + its four mip levels). */
+    private static final int SECTION_ARRAY_SIZE = LEVEL0_VOLUME + 8 * 8 * 8 + 4 * 4 * 4 + 2 * 2 * 2 + 1;
+
+    private final WorldEngine engine;
+    private final Map<Long, GhostSection> sections = new HashMap<>();
+    private final Map<UUID, GhostShip> ships = new HashMap<>();
+    private final Object lock = new Object();
+    private volatile boolean hasGhosts;
+    private long rebuilds;
+    private long mergedSections;
+
+    private SableGhostRegistry(final WorldEngine engine) {
+        this.engine = engine;
+    }
+
+    /** @return the registry for {@code engine}, creating it on first use. */
+    public static SableGhostRegistry of(final WorldEngine engine) {
+        return REGISTRIES.computeIfAbsent(engine, SableGhostRegistry::new);
+    }
+
+    /** Hot path: called from the ingest worker for every section, must be cheap when unused. */
+    public static void mergeIncoming(final WorldEngine engine, final VoxelizedSection section) {
+        final SableGhostRegistry registry = REGISTRIES.get(engine);
+        if (registry == null || !registry.hasGhosts) {
+            return;
+        }
+        registry.merge(section);
+    }
+
+    /** Drops all ghost state for a world (level unload / engine shutdown). */
+    public static void discard(final WorldEngine engine) {
+        REGISTRIES.remove(engine);
+    }
+
+    public static void discardAll() {
+        REGISTRIES.clear();
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Ingest merge
+    // ---------------------------------------------------------------------------------------------
+
+    private void merge(final VoxelizedSection section) {
+        final GhostSection ghost;
+        synchronized (this.lock) {
+            ghost = this.sections.get(key(section.x, section.y, section.z));
+        }
+        if (ghost == null) {
+            return;
+        }
+        synchronized (ghost) {
+            if (ghost.ghost.isEmpty()) {
+                return;
+            }
+            final long[] data = section.section;
+            for (final Long2LongMap.Entry entry : ghost.ghost.long2LongEntrySet()) {
+                final int idx = (int) entry.getLongKey();
+                ghost.baseline.put(idx, data[idx]);
+                data[idx] = entry.getLongValue();
+            }
+            section.lvl0NonAirCount = countNonAir(data);
+            this.mergedSections++;
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Ship (structure) bookkeeping
+    // ---------------------------------------------------------------------------------------------
+
+    /** A single structure's baked voxels, grouped by section key. */
+    public record ShipBake(Map<Long, Long2LongOpenHashMap> cellsBySection, long cellCount) {}
+
+    /**
+     * Publishes the freshly baked cells of one structure.
+     *
+     * @param id            stable structure id (Sable sub-level UUID)
+     * @param bake          cells per section, see {@link #bakeCells}
+     * @param lastPose      pose used for this bake, only stored for diagnostics
+     * @param stillPresent  {@code true} while Sable still tracks the structure. When {@code false}
+     *                      the cells are kept (that is the whole point) but marked stale.
+     */
+    public void setShipBlocks(final UUID id, final ShipBake bake, final double[] lastPose, final boolean stillPresent) {
+        final List<Long> touched = new ArrayList<>();
+        synchronized (this.lock) {
+            GhostShip ship = this.ships.get(id);
+            if (ship == null) {
+                ship = new GhostShip(id);
+                this.ships.put(id, ship);
+            }
+            final Set<Long> keys = new HashSet<>(ship.cellsBySection.keySet());
+            keys.addAll(bake.cellsBySection().keySet());
+
+            for (final Long sectionKey : keys) {
+                final Long2LongOpenHashMap oldCells = ship.cellsBySection.get(sectionKey);
+                final Long2LongOpenHashMap newCells = bake.cellsBySection().get(sectionKey);
+                if (sameCells(oldCells, newCells)) {
+                    continue;
+                }
+                touched.add(sectionKey);
+                if (newCells == null) {
+                    ship.cellsBySection.remove(sectionKey);
+                } else {
+                    ship.cellsBySection.put(sectionKey, newCells);
+                }
+                GhostSection ghost = this.sections.get(sectionKey);
+                if (ghost == null) {
+                    ghost = new GhostSection(unkeyX(sectionKey), unkeyY(sectionKey), unkeyZ(sectionKey));
+                    this.sections.put(sectionKey, ghost);
+                }
+                if (newCells == null) {
+                    ghost.parts.remove(id);
+                } else {
+                    ghost.parts.put(id, newCells);
+                }
+                ghost.rebuildUnion();
+            }
+            ship.lastPose = lastPose;
+            ship.present = stillPresent;
+            ship.cellCount = bake.cellCount();
+            ship.bakes++;
+            this.hasGhosts = !this.sections.isEmpty();
+        }
+        this.rebuild(touched);
+    }
+
+    /** Marks a structure as no longer known to Sable, keeping its ghost cells. */
+    public void markRemoved(final UUID id) {
+        synchronized (this.lock) {
+            final GhostShip ship = this.ships.get(id);
+            if (ship != null) {
+                ship.present = false;
+            }
+        }
+    }
+
+    /** Forgets a structure and restores the terrain underneath its cells. */
+    public void dropShip(final UUID id) {
+        final List<Long> touched = new ArrayList<>();
+        synchronized (this.lock) {
+            final GhostShip ship = this.ships.remove(id);
+            if (ship == null) {
+                return;
+            }
+            for (final Map.Entry<Long, Long2LongOpenHashMap> entry : ship.cellsBySection.entrySet()) {
+                final GhostSection ghost = this.sections.get(entry.getKey());
+                if (ghost == null) {
+                    continue;
+                }
+                ghost.parts.remove(id);
+                ghost.rebuildUnion();
+                touched.add(entry.getKey());
+            }
+            this.hasGhosts = !this.sections.isEmpty();
+        }
+        this.rebuild(touched);
+    }
+
+    /** Forgets every structure and restores the terrain underneath. */
+    public void clear() {
+        final List<Long> touched = new ArrayList<>();
+        synchronized (this.lock) {
+            for (final GhostSection ghost : this.sections.values()) {
+                ghost.parts.clear();
+                ghost.rebuildUnion();
+                touched.add(key(ghost.sx, ghost.sy, ghost.sz));
+            }
+            this.ships.clear();
+            this.hasGhosts = false;
+        }
+        this.rebuild(touched);
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Section rebuild (write ghost cells into the world, restoring the baseline where they went away)
+    // ---------------------------------------------------------------------------------------------
+
+    private void rebuild(final List<Long> sectionKeys) {
+        if (sectionKeys.isEmpty()) {
+            return;
+        }
+        for (final Long sectionKey : sectionKeys) {
+            final GhostSection ghost;
+            Long2LongOpenHashMap wanted;
+            synchronized (this.lock) {
+                ghost = this.sections.get(sectionKey);
+                if (ghost == null) {
+                    continue;
+                }
+                synchronized (ghost) {
+                    if (ghost.ghost.isEmpty() && ghost.baseline.isEmpty()) {
+                        this.sections.remove(sectionKey);
+                        continue;
+                    }
+                    wanted = new Long2LongOpenHashMap(ghost.ghost);
+                }
+            }
+            this.writeSection(ghost, wanted);
+            synchronized (this.lock) {
+                synchronized (ghost) {
+                    if (ghost.ghost.isEmpty() && ghost.baseline.isEmpty()) {
+                        this.sections.remove(sectionKey);
+                    }
+                }
+            }
+        }
+        synchronized (this.lock) {
+            this.hasGhosts = !this.sections.isEmpty();
+        }
+    }
+
+    private void writeSection(final GhostSection ghost, final Long2LongOpenHashMap wanted) {
+        try {
+            final long[] level0 = this.readLevel0(ghost);
+            final Long2LongOpenHashMap knownBaseline;
+            synchronized (ghost) {
+                knownBaseline = new Long2LongOpenHashMap(ghost.baseline);
+            }
+            // Cells this structure no longer covers: put the remembered terrain value back.
+            for (final Long2LongMap.Entry entry : knownBaseline.long2LongEntrySet()) {
+                final int idx = (int) entry.getLongKey();
+                if (!wanted.containsKey(idx)) {
+                    level0[idx] = entry.getLongValue();
+                }
+            }
+            // Apply the current cells. Cells we have no baseline for get the value that was in the
+            // world underneath them right now.
+            final Long2LongOpenHashMap additions = new Long2LongOpenHashMap();
+            for (final Long2LongMap.Entry entry : wanted.long2LongEntrySet()) {
+                final int idx = (int) entry.getLongKey();
+                if (!knownBaseline.containsKey(idx)) {
+                    additions.put(idx, level0[idx]);
+                }
+                level0[idx] = entry.getLongValue();
+            }
+            // Only touch the baseline cells that actually changed, so a terrain ingest that ran
+            // concurrently keeps the fresh values it recorded.
+            synchronized (ghost) {
+                for (final Long2LongMap.Entry entry : knownBaseline.long2LongEntrySet()) {
+                    final int idx = (int) entry.getLongKey();
+                    if (!wanted.containsKey(idx)) {
+                        ghost.baseline.remove(idx);
+                    }
+                }
+                for (final Long2LongMap.Entry entry : additions.long2LongEntrySet()) {
+                    ghost.baseline.putIfAbsent(entry.getLongKey(), entry.getLongValue());
+                }
+            }
+
+            final VoxelizedSection section = new VoxelizedSection(new long[SECTION_ARRAY_SIZE]);
+            System.arraycopy(level0, 0, section.section, 0, LEVEL0_VOLUME);
+            section.lvl0NonAirCount = countNonAir(section.section);
+            section.setPosition(ghost.sx, ghost.sy, ghost.sz);
+            WorldConversionFactory.mipSection(section, this.engine.getMapper());
+            WorldUpdater.insertUpdate(this.engine, section);
+            this.rebuilds++;
+        } catch (final IllegalStateException e) {
+            // World went away mid-frame (level change) - the registry is discarded with the engine.
+            Logger.warn("[Voxy] Sable LOD: dropping ghost write, world is no longer live");
+        } catch (final Throwable t) {
+            Logger.error("[Voxy] Sable LOD: failed to write ghost section", t);
+        }
+    }
+
+    /** Copies the 16&sup3; level-0 slice of the 32&sup3; world section that owns this chunk section. */
+    private long[] readLevel0(final GhostSection ghost) {
+        final long[] out = new long[LEVEL0_VOLUME];
+        final WorldSection worldSection = this.engine.acquire(0, ghost.sx >> 1, ghost.sy >> 1, ghost.sz >> 1);
+        try {
+            final long[] full = worldSection.copyData();
+            final int ox = (ghost.sx & 1) * 16;
+            final int oy = (ghost.sy & 1) * 16;
+            final int oz = (ghost.sz & 1) * 16;
+            for (int y = 0; y < 16; y++) {
+                for (int z = 0; z < 16; z++) {
+                    for (int x = 0; x < 16; x++) {
+                        out[(y << 8) | (z << 4) | x] = full[WorldSection.getIndex(ox + x, oy + y, oz + z)];
+                    }
+                }
+            }
+        } finally {
+            worldSection.release();
+        }
+        return out;
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Queries
+    // ---------------------------------------------------------------------------------------------
+
+    public boolean hasGhosts() {
+        return this.hasGhosts;
+    }
+
+    public int shipCount() {
+        synchronized (this.lock) {
+            return this.ships.size();
+        }
+    }
+
+    public int sectionCount() {
+        synchronized (this.lock) {
+            return this.sections.size();
+        }
+    }
+
+    public long rebuildCount() {
+        return this.rebuilds;
+    }
+
+    public long mergedSectionCount() {
+        return this.mergedSections;
+    }
+
+    /** Human readable dump for {@code /voxy sable status}. */
+    public List<String> describe() {
+        final List<String> out = new ArrayList<>();
+        synchronized (this.lock) {
+            out.add("structures: " + this.ships.size() + ", ghost sections: " + this.sections.size()
+                    + ", writes: " + this.rebuilds + ", terrain merges: " + this.mergedSections);
+            for (final GhostShip ship : this.ships.values()) {
+                out.add("  " + ship.id + (ship.present ? " [tracked]" : " [ghost]")
+                        + " cells=" + ship.cellCount + " sections=" + ship.cellsBySection.size()
+                        + " bakes=" + ship.bakes + " pose=" + formatPose(ship.lastPose));
+            }
+        }
+        return out;
+    }
+
+    private static String formatPose(final double[] pose) {
+        if (pose == null || pose.length < 3) {
+            return "?";
+        }
+        return String.format(java.util.Locale.ROOT, "%.1f/%.1f/%.1f", pose[0], pose[1], pose[2]);
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Helpers
+    // ---------------------------------------------------------------------------------------------
+
+    /**
+     * Builds a {@link ShipBake} from absolute world-space block positions, packing them into the
+     * 16&sup3; sections Voxy stores. One instance per structure bake; not thread safe.
+     */
+    public static final class ShipBakeBuilder {
+        private final Map<Long, Long2LongOpenHashMap> bySection = new HashMap<>();
+        private long count;
+
+        public void add(final int x, final int y, final int z, final int blockId, final int biomeId) {
+            final long sectionKey = key(x >> 4, y >> 4, z >> 4);
+            final Long2LongOpenHashMap cells = this.bySection.computeIfAbsent(sectionKey, k -> new Long2LongOpenHashMap());
+            final int idx = ((y & 15) << 8) | ((z & 15) << 4) | (x & 15);
+            cells.put(idx, Mapper.composeMappingId((byte) 0xF0, blockId, biomeId));
+            this.count++;
+        }
+
+        public long cellCount() {
+            return this.count;
+        }
+
+        public ShipBake build() {
+            return new ShipBake(this.bySection, this.count);
+        }
+    }
+
+    /** Level-0 voxel id for a block: full sky light, no block light. */
+    public static long voxelId(final Mapper mapper, final int blockId, final int biomeId) {
+        return Mapper.composeMappingId((byte) 0xF0, blockId, biomeId);
+    }
+
+    private static boolean sameCells(final Long2LongOpenHashMap a, final Long2LongOpenHashMap b) {
+        if (a == null || b == null) {
+            return a == b;
+        }
+        return a.equals(b);
+    }
+
+    private static int countNonAir(final long[] data) {
+        int nonAir = 0;
+        for (int i = 0; i < LEVEL0_VOLUME; i++) {
+            if (!Mapper.isAir(data[i])) {
+                nonAir++;
+            }
+        }
+        return nonAir;
+    }
+
+    private static long key(final int sx, final int sy, final int sz) {
+        return ((long) (sy & 0x1FFFFF) << 42) | ((long) (sz & 0x1FFFFF) << 21) | (sx & 0x1FFFFF);
+    }
+
+    private static int unkeyX(final long key) {
+        return sign21((int) (key & 0x1FFFFF));
+    }
+
+    private static int unkeyY(final long key) {
+        return sign21((int) ((key >> 42) & 0x1FFFFF));
+    }
+
+    private static int unkeyZ(final long key) {
+        return sign21((int) ((key >> 21) & 0x1FFFFF));
+    }
+
+    private static int sign21(final int value) {
+        return (value & 0x100000) != 0 ? value - 0x200000 : value;
+    }
+
+    private static final class GhostShip {
+        final UUID id;
+        final Map<Long, Long2LongOpenHashMap> cellsBySection = new HashMap<>();
+        double[] lastPose;
+        boolean present = true;
+        long cellCount;
+        int bakes;
+
+        GhostShip(final UUID id) {
+            this.id = id;
+        }
+    }
+
+    private static final class GhostSection {
+        final int sx;
+        final int sy;
+        final int sz;
+        final Map<UUID, Long2LongOpenHashMap> parts = new HashMap<>();
+        final Long2LongOpenHashMap ghost = new Long2LongOpenHashMap();
+        final Long2LongOpenHashMap baseline = new Long2LongOpenHashMap();
+
+        GhostSection(final int sx, final int sy, final int sz) {
+            this.sx = sx;
+            this.sy = sy;
+            this.sz = sz;
+        }
+
+        void rebuildUnion() {
+            this.ghost.clear();
+            for (final Long2LongOpenHashMap part : this.parts.values()) {
+                this.ghost.putAll(part);
+            }
+        }
+    }
+}

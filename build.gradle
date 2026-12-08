@@ -287,6 +287,16 @@ dependencies {
     // so no SodiumOptionsAPI / reeses-sodium-options compile deps are needed (the old gui.options.* API
     // they expose no longer exists in Sodium 0.8).
 
+    // Sable (physics sub-levels) - optional soft dependency.
+    // Compiled against the exact jar the runtime uses (see libs/): Sable's API is still moving
+    // between 2.0.x builds, so a published-modrinth coordinate would silently drift.
+    // Nothing from libs/ is bundled: the Sable sub-level bridge is loaded reflectively at runtime
+    // and stays completely inactive when Sable is not installed.
+    compileOnly files(
+            "libs/sable-neoforge-1.21.1-2.0.6.jar",
+            "libs/sable-companion-common-1.21.1-1.6.0.jar"
+    )
+
     // Optional mod dependencies - commented out for initial port
     // TODO: Add NeoForge versions when available
     //compileOnly "drouarb:nvidium:0.4.1-beta4:1.21.6@jar"
