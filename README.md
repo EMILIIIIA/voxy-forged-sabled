@@ -29,15 +29,17 @@ The original Voxy mod is licensed under **All Rights Reserved** by MCRcortex. Th
 With [Sable](https://modrinth.com/mod/sable) installed, Voxy can bake its physics sub-levels (airships,
 contraptions) into the LOD store and draw them far past the vanilla view distance:
 
-- **Far rendering.** Structures beyond the client render distance are voxelised (through Sable's own render
-  pose, so they keep their rotation) and written into Voxy's world storage as ordinary LOD data.
-- **No popping at the horizon.** When Sable unloads or stops tracking a structure, its last baked form stays
-  in the LOD store as a *ghost*, so a ship you saw a moment ago does not vanish when it leaves Sable's range.
+- **Far rendering.** While the client still knows a structure it is continuously voxelised in memory (through
+  Sable's own render pose, so rotation is kept). Once it is past the client render distance - or Sable stops
+  sending it - that capture is written into Voxy's world storage as ordinary LOD data and rendered from there.
+- **No popping at the horizon.** Sable deletes a client-side sub-level the moment the player leaves the client
+  render distance, so the bake that matters is the one taken *before* it goes: that capture becomes the
+  *ghost* and stays in the LOD store, so a ship you just flew past does not vanish behind you.
 - **Terrain keeps streaming underneath.** Every terrain section Voxy ingests re-applies the ghost voxels and
   remembers the terrain underneath them, so walking up to a ghost does not punch holes in the world, and
   dropping the ghost puts the real terrain back.
-- **No double drawing.** Structures inside the render distance are left to Sable's renderer; the ghost takes
-  over only beyond it (`sableBakeMinChunks`).
+- **No double drawing.** Capturing is free of side effects: nothing is written to the world while the structure
+  is still inside the render distance and drawn by Sable (`sableBakeMinChunks`).
 
 Commands:
 
