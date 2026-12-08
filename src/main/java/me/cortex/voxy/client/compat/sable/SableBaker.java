@@ -107,6 +107,8 @@ final class SableBaker {
         int savedVersion = -1;
         /** Ticks spent close to the player while Sable did not know the structure. */
         long goneTicks;
+        /** Game time of the last scan that still had the structure. */
+        long lastSeenTick;
 
         Tracked(final UUID id) {
             this.id = id;
@@ -177,6 +179,7 @@ final class SableBaker {
             final Tracked tracked = TRACKED.computeIfAbsent(id, Tracked::new);
             tracked.present = true;
             tracked.missingScans = 0;
+            tracked.lastSeenTick = gameTime;
 
             final Pose3dc pose;
             try {
@@ -239,21 +242,33 @@ final class SableBaker {
         if (radius <= 0) {
             return;
         }
+        final long now = minecraft.level.getGameTime();
         final java.util.Iterator<Map.Entry<UUID, Tracked>> iterator = TRACKED.entrySet().iterator();
         while (iterator.hasNext()) {
             final Tracked tracked = iterator.next().getValue();
-            if (tracked.present || tracked.cachedBake == null) {
+            if (tracked.present || tracked.cachedBake == null || tracked.cachedPose == null) {
                 tracked.goneTicks = 0;
                 continue;
             }
             final double[] pose = tracked.cachedPose;
-            if (pose == null) {
-                continue;
-            }
             final double dx = pose[0] - minecraft.player.getX();
             final double dy = pose[1] - minecraft.player.getY();
             final double dz = pose[2] - minecraft.player.getZ();
-            if (dx * dx + dy * dy + dz * dz > radius * radius) {
+            final double distanceSq = dx * dx + dy * dy + dz * dz;
+            if (distanceSq > radius * radius) {
+                tracked.goneTicks = 0;
+                continue;
+            }
+            // "Proof" requires looking at the place: it only counts as gone when the chunk it was
+            // left in is actually loaded on the client. Sable routinely drops a structure from the
+            // client for a moment while it is still perfectly alive (its own streaming is not
+            // distance-only), so distance alone would delete live ships - which it did.
+            if (!minecraft.level.getChunkSource().hasChunk((int) Math.floor(pose[0]) >> 4, (int) Math.floor(pose[2]) >> 4)) {
+                tracked.goneTicks = 0;
+                continue;
+            }
+            // And it must have been absent for the whole grace period, not merely "not sent right now".
+            if (now - tracked.lastSeenTick < graceTicks) {
                 tracked.goneTicks = 0;
                 continue;
             }
@@ -262,7 +277,8 @@ final class SableBaker {
                 SableGhostRegistry.of(engine).dropShip(tracked.id);
                 iterator.remove();
                 Logger.info("[Voxy] Sable LOD: ghost " + tracked.id + " is gone from where it was left ("
-                        + (int) Math.sqrt(dx * dx + dy * dy + dz * dz) + " blocks away, no Sable structure) - removed");
+                        + (int) Math.sqrt(distanceSq) + " blocks away, chunk loaded, no Sable structure for "
+                        + (graceTicks / 20) + " s) - removed");
             }
         }
     }

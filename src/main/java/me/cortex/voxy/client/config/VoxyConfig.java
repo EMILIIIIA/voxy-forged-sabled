@@ -145,8 +145,8 @@ public class VoxyConfig {
     // Drop a ghost when the player stands this close (0 = derive from Sable's tracking range, capped at
     // 256) for this many ticks (0 = never) and Sable still does not know the structure: the structure
     // really is gone, so the floating copy is removed and the terrain underneath restored.
-    public int sableGhostProvenGoneBlocks = 0;
-    public int sableGhostProvenGoneTicks = 200;
+    public int sableGhostProvenGoneBlocks = 96;
+    public int sableGhostProvenGoneTicks = 600;
 
     private static VoxyConfig loadOrCreate() {
         if (VoxyCommon.isAvailable()) {
