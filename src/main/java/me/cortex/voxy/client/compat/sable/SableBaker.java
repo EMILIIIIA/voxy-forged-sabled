@@ -75,6 +75,9 @@ final class SableBaker {
     private static boolean warnedNoPlot;
     private static String loadedWorldId;
     private static long lastPersistTick = -1_000_000L;
+    private static long bakeNanos;
+    private static long bakeMaxNanos;
+    private static int bakeCount;
 
     private SableBaker() {}
 
@@ -808,6 +811,8 @@ final class SableBaker {
         }
     }
     static void appendStatus(final List<String> out) {
+        out.add("bakes: " + bakeCount + ", avg " + String.format(java.util.Locale.ROOT, "%.2f", bakeCount == 0 ? 0.0 : bakeNanos / 1.0e6 / bakeCount)
+                + " ms, max " + String.format(java.util.Locale.ROOT, "%.2f", bakeMaxNanos / 1.0e6) + " ms");
         out.add("tracked structures: " + TRACKED.size() + " (client side)");
         if (engine != null) {
             out.addAll(SableGhostRegistry.of(engine).describe());

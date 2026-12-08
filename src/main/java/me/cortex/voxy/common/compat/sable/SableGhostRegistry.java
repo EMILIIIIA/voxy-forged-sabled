@@ -59,6 +59,10 @@ public final class SableGhostRegistry {
     private volatile boolean hasGhosts;
     private long rebuilds;
     private long mergedSections;
+    private long mergeNanos;
+    private long writeNanos;
+    private long maxWriteNanos;
+    private long writeCount;
 
     private SableGhostRegistry(final WorldEngine engine) {
         this.engine = engine;
@@ -92,6 +96,7 @@ public final class SableGhostRegistry {
     // ---------------------------------------------------------------------------------------------
 
     private void merge(final VoxelizedSection section) {
+        final long t0 = System.nanoTime();
         final GhostSection ghost;
         synchronized (this.lock) {
             ghost = this.sections.get(key(section.x, section.y, section.z));
@@ -111,6 +116,7 @@ public final class SableGhostRegistry {
             }
             section.lvl0NonAirCount = countNonAir(data);
             this.mergedSections++;
+            this.mergeNanos += System.nanoTime() - t0;
         }
     }
 
@@ -260,6 +266,7 @@ public final class SableGhostRegistry {
     }
 
     private void writeSection(final GhostSection ghost, final Long2LongOpenHashMap wanted) {
+        final long t0 = System.nanoTime();
         try {
             final long[] level0 = this.readLevel0(ghost);
             final Long2LongOpenHashMap knownBaseline;
@@ -303,6 +310,10 @@ public final class SableGhostRegistry {
             section.setPosition(ghost.sx, ghost.sy, ghost.sz);
             WorldConversionFactory.mipSection(section, this.engine.getMapper());
             WorldUpdater.insertUpdate(this.engine, section);
+            final long elapsed = System.nanoTime() - t0;
+            this.writeNanos += elapsed;
+            if (elapsed > this.maxWriteNanos) this.maxWriteNanos = elapsed;
+            this.writeCount++;
             this.rebuilds++;
         } catch (final IllegalStateException e) {
             // World went away mid-frame (level change) - the registry is discarded with the engine.
@@ -338,6 +349,16 @@ public final class SableGhostRegistry {
     // Queries
     // ---------------------------------------------------------------------------------------------
 
+    private long liveCells() {
+        long cells = 0;
+        synchronized (this.lock) {
+            for (final GhostSection section : this.sections.values()) {
+                cells += section.ghost.size();
+            }
+        }
+        return cells;
+    }
+
     public boolean hasGhosts() {
         return this.hasGhosts;
     }
@@ -365,6 +386,12 @@ public final class SableGhostRegistry {
     /** Human readable dump for {@code /voxy sable status}. */
     public List<String> describe() {
         final List<String> out = new ArrayList<>();
+        out.add("perf: ghost writes=" + this.writeCount
+                + " avg=" + String.format(java.util.Locale.ROOT, "%.2f", this.writeCount == 0 ? 0.0 : this.writeNanos / 1.0e6 / this.writeCount) + " ms"
+                + " max=" + String.format(java.util.Locale.ROOT, "%.2f", this.maxWriteNanos / 1.0e6) + " ms"
+                + ", terrain merges=" + this.mergedSections
+                + " avg=" + String.format(java.util.Locale.ROOT, "%.1f", this.mergedSections == 0 ? 0.0 : this.mergeNanos / 1.0e3 / this.mergedSections) + " us"
+                + ", ghost cells live=" + this.liveCells());
         synchronized (this.lock) {
             out.add("structures: " + this.ships.size() + ", ghost sections: " + this.sections.size()
                     + ", writes: " + this.rebuilds + ", terrain merges: " + this.mergedSections);
