@@ -109,6 +109,7 @@ final class SableBaker {
         long goneTicks;
         /** Game time of the last scan that still had the structure. */
         long lastSeenTick;
+        int flushes;
 
         Tracked(final UUID id) {
             this.id = id;
@@ -209,7 +210,7 @@ final class SableBaker {
                 continue;
             }
             tracked.missingScans++;
-            if (tracked.missingScans >= Math.max(2, 200 / interval)) {
+            if (tracked.missingScans >= 1) {
                 // Sable deleted the client-side sub-level. This is the moment the ghost has to go
                 // live: write the last bake we managed to capture while it was still here.
                 flushCache(tracked);
@@ -234,7 +235,7 @@ final class SableBaker {
         if (engine == null || minecraft.player == null) {
             return;
         }
-        final int graceTicks = VoxyConfig.CONFIG.sableGhostProvenGoneTicks;
+        final int graceTicks = VoxyConfig.CONFIG.sableGhostPruneTicks;
         if (graceTicks <= 0) {
             return;
         }
@@ -285,7 +286,7 @@ final class SableBaker {
 
     /** How close the player must be for "Sable does not know it" to mean "it is gone". */
     private static double provenGoneRadius() {
-        final int configured = VoxyConfig.CONFIG.sableGhostProvenGoneBlocks;
+        final int configured = VoxyConfig.CONFIG.sableGhostPruneBlocks;
         if (configured > 0) {
             return configured;
         }
@@ -350,6 +351,15 @@ final class SableBaker {
         tracked.flushedVersion = tracked.cacheVersion;
         tracked.baked = true;
         tracked.pose = tracked.cachedPose;
+        tracked.flushes++;
+        if (tracked.flushes == 1 || tracked.flushes % 60 == 0) {
+            Logger.info("[Voxy] Sable LOD: ghost " + tracked.id + " written ("
+                    + tracked.cachedBake.cellCount() + " cells, "
+                    + tracked.cachedBake.cellsBySection().size() + " sections) at "
+                    + (tracked.cachedPose == null ? "?" : String.format(java.util.Locale.ROOT,
+                    "%.1f/%.1f/%.1f", tracked.cachedPose[0], tracked.cachedPose[1], tracked.cachedPose[2]))
+                    + (tracked.present ? " [tracked]" : " [gone]"));
+        }
     }
 
     private static boolean samePose(final double[] previous, final Pose3dc pose) {

@@ -145,8 +145,10 @@ public class VoxyConfig {
     // Drop a ghost when the player stands this close (0 = derive from Sable's tracking range, capped at
     // 256) for this many ticks (0 = never) and Sable still does not know the structure: the structure
     // really is gone, so the floating copy is removed and the terrain underneath restored.
-    public int sableGhostProvenGoneBlocks = 96;
-    public int sableGhostProvenGoneTicks = 600;
+    public int sableGhostPruneBlocks = 96;
+    // Renamed from sableGhostProvenGone* so older config files fall back to "off" instead of
+    // keeping an aggressive value: pruning must be opted into.
+    public int sableGhostPruneTicks = 0;
 
     private static VoxyConfig loadOrCreate() {
         if (VoxyCommon.isAvailable()) {
@@ -224,8 +226,8 @@ public class VoxyConfig {
         this.sableMaxBakesPerScan = Math.clamp(this.sableMaxBakesPerScan, 1, 64);
         this.sableMaxBlocksPerShip = Math.clamp(this.sableMaxBlocksPerShip, 1024, 4_000_000);
         this.sableServerRangeBlocks = Math.clamp(this.sableServerRangeBlocks, 0, 16384);
-        this.sableGhostProvenGoneBlocks = Math.clamp(this.sableGhostProvenGoneBlocks, 0, 4096);
-        this.sableGhostProvenGoneTicks = Math.clamp(this.sableGhostProvenGoneTicks, 0, 20 * 600);
+        this.sableGhostPruneBlocks = Math.clamp(this.sableGhostPruneBlocks, 0, 4096);
+        this.sableGhostPruneTicks = Math.clamp(this.sableGhostPruneTicks, 0, 20 * 600);
     }
 
     public int getLodRenderDistanceBlocks() {
