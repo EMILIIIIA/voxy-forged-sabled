@@ -151,4 +151,16 @@ public final class SableBridge {
             return 0;
         }
     }
+
+    /** Writes the captured ghosts of this world to disk right now. */
+    public static void saveGhosts() {
+        if (!isPresent()) {
+            return;
+        }
+        try {
+            SableBaker.persistGhosts();
+        } catch (final Throwable t) {
+            Logger.error("[Voxy] Failed to save Sable ghosts", t);
+        }
+    }
 }

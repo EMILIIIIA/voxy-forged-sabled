@@ -94,6 +94,7 @@ public class VoxyCommands {
                         .then(Commands.literal("clear").executes(VoxyCommands::sableClear))
                         .then(Commands.literal("rebake").executes(VoxyCommands::sableRebake))
                         .then(Commands.literal("bake").executes(VoxyCommands::sableBakeNow))
+                        .then(Commands.literal("save").executes(VoxyCommands::sableSave))
                         .then(Commands.literal("debug").executes(VoxyCommands::sableDebug)))
                 .then(imports);
     }
@@ -159,6 +160,12 @@ public class VoxyCommands {
         var baked = me.cortex.voxy.client.compat.sable.SableBridge.forceBakeNow();
         ctx.getSource().sendSuccess(()->Component.literal("Forced Sable bake: " + baked
                 + " structure(s) written to the LOD store (see the log for cell counts)"), false);
+        return 0;
+    }
+
+    private static int sableSave(CommandContext<CommandSourceStack> ctx) {
+        me.cortex.voxy.client.compat.sable.SableBridge.saveGhosts();
+        ctx.getSource().sendSuccess(()->Component.literal("Sable LOD ghosts written to disk (see the log for the file and size)"), false);
         return 0;
     }
 

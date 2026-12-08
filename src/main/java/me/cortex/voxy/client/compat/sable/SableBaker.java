@@ -13,10 +13,16 @@ import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.common.compat.sable.SableGhostRegistry;
 import me.cortex.voxy.common.world.WorldEngine;
 import me.cortex.voxy.common.world.other.Mapper;
+import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import me.cortex.voxy.commonImpl.WorldIdentifier;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.Holder;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.NbtAccounter;
+import net.minecraft.nbt.NbtIo;
+import net.minecraft.nbt.Tag;
 import net.minecraft.util.Mth;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.biome.Biome;
@@ -26,6 +32,10 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import org.joml.Vector3d;
 
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -63,6 +73,8 @@ final class SableBaker {
     private static long lastScanTick = -1_000_000L;
     private static int cursor;
     private static boolean warnedNoPlot;
+    private static String loadedWorldId;
+    private static long lastPersistTick = -1_000_000L;
 
     private SableBaker() {}
 
@@ -114,11 +126,18 @@ final class SableBaker {
             container = null;
         }
         final WorldEngine currentEngine = WorldIdentifier.ofEngineNullable(minecraft.level);
-        if (currentEngine != engine) {
+        final String worldId = currentWorldId(minecraft);
+        if (currentEngine != engine || !java.util.Objects.equals(worldId, loadedWorldId)) {
             // Dimension change / world switch: the previous ghost table belongs to the old engine.
+            persistGhosts();
             TRACKED.clear();
             engine = currentEngine;
             biomeId = -1;
+            loadedWorldId = worldId;
+            restoreGhosts(worldId);
+        }
+        if (engine != null) {
+            maybePersistGhosts(minecraft);
         }
         if (container == null || engine == null) {
             return;
@@ -809,11 +828,199 @@ final class SableBaker {
         return baked;
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // Persistence: the ghost table survives world reloads
+    // ---------------------------------------------------------------------------------------------
+
+    private static final int GHOST_FORMAT = 1;
+    private static final int MAX_PERSIST_SHIPS = 64;
+    private static final long MAX_PERSIST_CELLS = 2_000_000L;
+    private static final int PERSIST_INTERVAL_TICKS = 600;
+
+    private static String currentWorldId(final Minecraft minecraft) {
+        try {
+            final WorldIdentifier identifier = WorldIdentifier.of(minecraft.level);
+            return identifier == null ? null : identifier.getWorldId();
+        } catch (final Throwable t) {
+            return null;
+        }
+    }
+
+    private static Path ghostsFile(final String worldId) {
+        final String safe = worldId == null ? "unknown" : worldId.replaceAll("[^A-Za-z0-9._-]", "_");
+        return Minecraft.getInstance().gameDirectory.toPath().resolve("voxysable").resolve("ghosts-" + safe + ".nbt");
+    }
+
+    private static void maybePersistGhosts(final Minecraft minecraft) {
+        if (!VoxyConfig.CONFIG.sableGhostPersist) {
+            return;
+        }
+        final long now = minecraft.level.getGameTime();
+        if (now - lastPersistTick < PERSIST_INTERVAL_TICKS) {
+            return;
+        }
+        lastPersistTick = now;
+        if (hasPersistableGhosts()) {
+            persistGhosts();
+        }
+    }
+
+    private static boolean hasPersistableGhosts() {
+        for (final Tracked tracked : TRACKED.values()) {
+            if (tracked.cachedBake != null && tracked.baked) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Writes every live ghost's captured cells to {@code <gameDir>/voxysable/ghosts-<world>.nbt}. */
+    static void persistGhosts() {
+        if (engine == null || loadedWorldId == null || !VoxyConfig.CONFIG.sableGhostPersist) {
+            return;
+        }
+        if (!hasPersistableGhosts()) {
+            return;
+        }
+        long start = System.nanoTime();
+        try {
+            final CompoundTag root = new CompoundTag();
+            root.putInt("format", GHOST_FORMAT);
+            root.putString("world", loadedWorldId);
+            final ListTag ships = new ListTag();
+            long cellsWritten = 0;
+            int written = 0;
+            for (final Tracked tracked : TRACKED.values()) {
+                if (tracked.cachedBake == null || !tracked.baked) {
+                    continue;
+                }
+                if (written >= MAX_PERSIST_SHIPS || cellsWritten > MAX_PERSIST_CELLS) {
+                    Logger.warn("[Voxy] Sable LOD: ghost persist budget reached, the rest only lasts this session");
+                    break;
+                }
+                final CompoundTag ship = new CompoundTag();
+                ship.putUUID("id", tracked.id);
+                final double[] pose = tracked.cachedPose == null ? new double[7] : tracked.cachedPose;
+                ship.putDouble("x", pose[0]);
+                ship.putDouble("y", pose[1]);
+                ship.putDouble("z", pose[2]);
+                ship.putDouble("qx", pose.length > 3 ? pose[3] : 0.0);
+                ship.putDouble("qy", pose.length > 4 ? pose[4] : 0.0);
+                ship.putDouble("qz", pose.length > 5 ? pose[5] : 0.0);
+                ship.putDouble("qw", pose.length > 6 ? pose[6] : 1.0);
+                final ListTag sections = new ListTag();
+                for (final Map.Entry<Long, Long2LongOpenHashMap> entry : tracked.cachedBake.cellsBySection().entrySet()) {
+                    final Long2LongOpenHashMap cells = entry.getValue();
+                    if (cells.isEmpty()) {
+                        continue;
+                    }
+                    final int[] indices = new int[cells.size()];
+                    final long[] ids = new long[cells.size()];
+                    int i = 0;
+                    for (final it.unimi.dsi.fastutil.longs.Long2LongMap.Entry cell : cells.long2LongEntrySet()) {
+                        indices[i] = (int) cell.getLongKey();
+                        ids[i] = cell.getLongValue();
+                        i++;
+                    }
+                    final CompoundTag section = new CompoundTag();
+                    section.putLong("k", entry.getKey());
+                    section.putIntArray("i", indices);
+                    section.putLongArray("v", ids);
+                    sections.add(section);
+                    cellsWritten += indices.length;
+                }
+                ship.put("sections", sections);
+                ships.add(ship);
+                written++;
+            }
+            root.put("ships", ships);
+            final Path file = ghostsFile(loadedWorldId);
+            Files.createDirectories(file.getParent());
+            try (OutputStream out = Files.newOutputStream(file)) {
+                NbtIo.writeCompressed(root, out);
+            }
+            Logger.info("[Voxy] Sable LOD: saved " + written + " ghost structure(s), " + cellsWritten
+                    + " cells in " + ((System.nanoTime() - start) / 1_000_000) + " ms -> " + file.getFileName());
+        } catch (final Throwable t) {
+            Logger.error("[Voxy] Sable LOD: failed to save ghosts", t);
+        }
+    }
+
+    /** Restores previously saved ghosts of this world into the LOD store. */
+    private static void restoreGhosts(final String worldId) {
+        if (engine == null || worldId == null || !VoxyConfig.CONFIG.sableGhostPersist) {
+            return;
+        }
+        final Path file = ghostsFile(worldId);
+        if (!Files.exists(file)) {
+            return;
+        }
+        try (InputStream in = Files.newInputStream(file)) {
+            final CompoundTag root = NbtIo.readCompressed(in, NbtAccounter.unlimitedHeap());
+            if (root.getInt("format") != GHOST_FORMAT) {
+                Logger.warn("[Voxy] Sable LOD: ignoring saved ghosts, format " + root.getInt("format") + " is not " + GHOST_FORMAT);
+                return;
+            }
+            final ListTag ships = root.getList("ships", Tag.TAG_COMPOUND);
+            int restored = 0;
+            for (int i = 0; i < ships.size(); i++) {
+                final CompoundTag ship = ships.getCompound(i);
+                final UUID id;
+                try {
+                    id = ship.getUUID("id");
+                } catch (final Throwable t) {
+                    continue;
+                }
+                final double[] pose = new double[]{
+                        ship.getDouble("x"), ship.getDouble("y"), ship.getDouble("z"),
+                        ship.getDouble("qx"), ship.getDouble("qy"), ship.getDouble("qz"), ship.getDouble("qw")};
+                final Map<Long, Long2LongOpenHashMap> cellsBySection = new HashMap<>();
+                long count = 0;
+                final ListTag sections = ship.getList("sections", Tag.TAG_COMPOUND);
+                for (int j = 0; j < sections.size(); j++) {
+                    final CompoundTag section = sections.getCompound(j);
+                    final int[] indices = section.getIntArray("i");
+                    final long[] ids = section.getLongArray("v");
+                    if (indices.length == 0 || indices.length != ids.length) {
+                        continue;
+                    }
+                    final Long2LongOpenHashMap cells = new Long2LongOpenHashMap(indices.length);
+                    for (int k = 0; k < indices.length; k++) {
+                        cells.put(indices[k], ids[k]);
+                    }
+                    cellsBySection.put(section.getLong("k"), cells);
+                    count += indices.length;
+                }
+                if (cellsBySection.isEmpty()) {
+                    continue;
+                }
+                final SableGhostRegistry.ShipBake bake = new SableGhostRegistry.ShipBake(cellsBySection, count);
+                SableGhostRegistry.of(engine).setShipBlocks(id, bake, pose, false);
+                final Tracked tracked = TRACKED.computeIfAbsent(id, Tracked::new);
+                tracked.cachedBake = bake;
+                tracked.cachedPose = pose;
+                tracked.cacheVersion++;
+                tracked.flushedVersion = tracked.cacheVersion;
+                tracked.baked = true;
+                tracked.present = false;
+                restored++;
+            }
+            if (restored > 0) {
+                Logger.info("[Voxy] Sable LOD: restored " + restored + " ghost structure(s) from " + file.getFileName());
+            }
+        } catch (final Throwable t) {
+            Logger.error("[Voxy] Sable LOD: failed to read saved ghosts", t);
+        }
+    }
+
     static void onLevelUnload() {
+        persistGhosts();
         SableServerRange.restore();
         TRACKED.clear();
         engine = null;
         biomeId = -1;
+        loadedWorldId = null;
         lastScanTick = -1_000_000L;
+        lastPersistTick = -1_000_000L;
     }
 }

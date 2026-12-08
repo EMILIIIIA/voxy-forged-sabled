@@ -139,6 +139,9 @@ public class VoxyConfig {
     // config file is untouched and the original value comes back on world exit. 0 = leave Sable alone.
     // Costs are Sable's own: a bigger range means more loaded sub-levels, physics and network traffic.
     public int sableServerRangeBlocks = 0;
+    // Keep captured ghost structures across world reloads (gameDir/voxysable/ghosts-<world>.nbt), so a
+    // ship that Sable unloaded is still drawn by Voxy the next time the world is opened.
+    public boolean sableGhostPersist = true;
 
     private static VoxyConfig loadOrCreate() {
         if (VoxyCommon.isAvailable()) {

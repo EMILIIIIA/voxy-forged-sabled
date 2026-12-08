@@ -50,6 +50,7 @@ Commands:
 | `/voxy sable clear` | delete every ghost and restore the terrain underneath |
 | `/voxy sable rebake` | force a re-bake on the next scan |
 | `/voxy sable bake` | diagnostic: bake every known structure once, ignoring the distance gate |
+| `/voxy sable save` | write the captured ghosts of this world to disk now |
 | `/voxy sable debug` | per-structure dump: pose, bounds, plot chunk range, chosen coordinate space, validation error |
 
 Config keys in `config/voxy-config.json`:
@@ -63,6 +64,7 @@ Config keys in `config/voxy-config.json`:
 | `sableMaxBakesPerScan` | `2` | bake budget per scan, so a big fleet cannot stall the client |
 | `sableMaxBlocksPerShip` | `200000` | structures above this are skipped with a warning |
 | `sableServerRangeBlocks` | `0` | integrated server only: raise Sable's `sub_level_tracking_range` to at least this many blocks while a world is open (in memory only, restored on exit) |
+| `sableGhostPersist` | `true` | keep captured ghosts across world reloads (`voxysable/ghosts-<world>.nbt`), so a ship Sable unloaded is still drawn after a restart |
 
 How far a ghost can be baked depends on what the client actually receives: Sable only syncs sub-levels
 inside its `sub_level_tracking_range` (server side, `config/sable-common.toml`, default `320` blocks). Raise
