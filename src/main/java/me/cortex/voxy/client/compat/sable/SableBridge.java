@@ -55,15 +55,17 @@ public final class SableBridge {
         levelLoaded = true;
         try {
             SableBaker.tick(minecraft);
-        } catch (final NoClassDefFoundError e) {
-            // Sable was removed at runtime, or its API moved under us: stay quiet and stand down.
+        } catch (final LinkageError e) {
+            // NoClassDefFoundError / NoSuchMethodError / IncompatibleClassChangeError: Sable was
+            // removed or its API moved under us, so the bridge can never work - stand down.
             disabledAfterFailure = true;
-            Logger.warn("[Voxy] Sable integration disabled - Sable classes are not available (" + e.getMessage() + ")");
+            Logger.warn("[Voxy] Sable integration disabled - Sable's API does not match (" + e + ")");
         } catch (final Throwable t) {
+            // A one-off failure (odd structure, chunk being replaced, ...) must not kill the bridge;
+            // the failing structure is skipped and retried on a later scan.
             if (!failureLogged) {
                 failureLogged = true;
-                Logger.error("[Voxy] Sable LOD bridge failed, disabling it for this session", t);
-                disabledAfterFailure = true;
+                Logger.error("[Voxy] Sable LOD bridge hit an error (will keep trying)", t);
             }
         }
     }

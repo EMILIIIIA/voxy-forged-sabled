@@ -77,8 +77,10 @@ final class SableBaker {
         double offsetZ;
         boolean offsetKnown;
         boolean tooBig;
+        boolean errorLogged;
         int offsetFailures;
         double lastError;
+        long nextForcedBake;
         int bakes;
 
         Tracked(final UUID id) {
@@ -139,41 +141,24 @@ final class SableBaker {
             tracked.present = true;
             tracked.missingScans = 0;
 
-            final Pose3dc pose = subLevel.renderPose();
+            final Pose3dc pose;
+            try {
+                pose = subLevel.renderPose();
+            } catch (final Throwable t) {
+                continue;
+            }
             if (pose == null) {
                 continue;
             }
-            final double distance = horizontalDistanceSq(minecraft, pose);
-            final double minChunks = effectiveMinChunks(minecraft);
-            final double minDistance = minChunks * 16.0;
-            final double maxDistance = VoxyConfig.CONFIG.sableBakeMaxChunks > 0
-                    ? (double) VoxyConfig.CONFIG.sableBakeMaxChunks * 16.0
-                    : Double.MAX_VALUE;
-
-            final boolean shouldBake = distance >= minDistance * minDistance && distance <= maxDistance * maxDistance;
-            if (!shouldBake) {
-                // Two chunks of hysteresis so a structure hovering on the boundary is not
-                // baked/dropped/baked every scan.
-                final double dropDistance = Math.max(1.0, minChunks - 2.0) * 16.0;
-                if (tracked.baked && distance < dropDistance * dropDistance) {
-                    // Sable renders it normally at this range: drop the ghost so the two never
-                    // overlap. It is re-baked as soon as it leaves the near field again.
-                    SableGhostRegistry.of(engine).dropShip(id);
-                    tracked.baked = false;
+            try {
+                if (handleStructure(minecraft, subLevel, pose, tracked, id, maxBakes, bakesThisScan)) {
+                    bakesThisScan++;
                 }
-                continue;
-            }
-            if (tracked.tooBig) {
-                continue;
-            }
-            if (bakesThisScan >= maxBakes) {
-                continue;
-            }
-            if (tracked.baked && !poseChanged(tracked.pose, pose)) {
-                continue;
-            }
-            if (bake(subLevel, pose, tracked)) {
-                bakesThisScan++;
+            } catch (final Throwable t) {
+                if (!tracked.errorLogged) {
+                    tracked.errorLogged = true;
+                    Logger.error("[Voxy] Sable LOD: structure " + id + " could not be baked, skipping it", t);
+                }
             }
         }
 
@@ -190,6 +175,47 @@ final class SableBaker {
                 Logger.info("[Voxy] Sable structure " + tracked.id + " is no longer tracked - its LOD stays as a ghost");
             }
         }
+    }
+
+    /** @return true when a bake happened (so the per-scan budget is consumed). */
+    private static boolean handleStructure(final Minecraft minecraft, final ClientSubLevel subLevel,
+                                           final Pose3dc pose, final Tracked tracked, final UUID id,
+                                           final int maxBakes, final int bakesThisScan) {
+        final double distance = horizontalDistanceSq(minecraft, pose);
+        final double minChunks = effectiveMinChunks(minecraft);
+        final double minDistance = minChunks * 16.0;
+        final double maxDistance = VoxyConfig.CONFIG.sableBakeMaxChunks > 0
+                ? (double) VoxyConfig.CONFIG.sableBakeMaxChunks * 16.0
+                : Double.MAX_VALUE;
+
+        final boolean shouldBake = distance >= minDistance * minDistance && distance <= maxDistance * maxDistance;
+        if (!shouldBake) {
+            // Two chunks of hysteresis so a structure hovering on the boundary is not
+            // baked/dropped/baked every scan.
+            final double dropDistance = Math.max(1.0, minChunks - 2.0) * 16.0;
+            if (tracked.baked && distance < dropDistance * dropDistance) {
+                // Sable renders it normally at this range: drop the ghost so the two never
+                // overlap. It is re-baked as soon as it leaves the near field again.
+                SableGhostRegistry.of(engine).dropShip(id);
+                tracked.baked = false;
+            }
+            return false;
+        }
+        if (tracked.tooBig || bakesThisScan >= maxBakes) {
+            return false;
+        }
+        // Rebake when the pose moved, and also periodically even if it did not: Sable streams the
+        // blocks of a structure in over several ticks, so a bake that ran too early would keep a
+        // half-built ghost forever.
+        final long now = minecraft.level.getGameTime();
+        if (tracked.baked && !poseChanged(tracked.pose, pose) && now < tracked.nextForcedBake) {
+            return false;
+        }
+        final boolean baked = bake(subLevel, pose, tracked);
+        if (baked) {
+            tracked.nextForcedBake = now + Math.max(200L, VoxyConfig.CONFIG.sableBakeIntervalTicks * 10L);
+        }
+        return baked;
     }
 
     private static double effectiveMinChunks(final Minecraft minecraft) {
