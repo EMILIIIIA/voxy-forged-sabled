@@ -149,6 +149,9 @@ public class VoxyConfig {
     // Renamed from sableGhostProvenGone* so older config files fall back to "off" instead of
     // keeping an aggressive value: pruning must be opted into.
     public int sableGhostPruneTicks = 0;
+    // Diagnostic: draw a wireframe box around every captured ghost (red = gone ghost, blue = still
+    // tracked). Proves whether a missing ship is missing from the data or only from the LOD render.
+    public boolean sableGhostDebugBoxes = true;
 
     private static VoxyConfig loadOrCreate() {
         if (VoxyCommon.isAvailable()) {

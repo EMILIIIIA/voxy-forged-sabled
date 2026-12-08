@@ -110,6 +110,7 @@ final class SableBaker {
         /** Game time of the last scan that still had the structure. */
         long lastSeenTick;
         int flushes;
+        int minBX, minBY, minBZ, maxBX, maxBY, maxBZ;
 
         Tracked(final UUID id) {
             this.id = id;
@@ -526,6 +527,12 @@ final class SableBaker {
         final SableGhostRegistry.ShipBake bake = builder.build();
         tracked.cachedBake = bake;
         tracked.cachedPose = poseArray(pose);
+        tracked.minBX = cursor.minX;
+        tracked.minBY = cursor.minY;
+        tracked.minBZ = cursor.minZ;
+        tracked.maxBX = cursor.maxX;
+        tracked.maxBY = cursor.maxY;
+        tracked.maxBZ = cursor.maxZ;
         tracked.cacheVersion++;
         tracked.bakes++;
         if (tracked.bakes == 1 || tracked.bakes % 50 == 0) {
@@ -835,6 +842,21 @@ final class SableBaker {
                     + " surface=" + surface
                     + (pose[1] < surface - 2 ? " BURIED" : ""));
         }
+    }
+
+    /** Bounds of one captured ghost, for the diagnostic overlay. */
+    record GhostBox(boolean ghost, int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {}
+
+    static List<GhostBox> ghostBoxes() {
+        final List<GhostBox> out = new java.util.ArrayList<>();
+        for (final Tracked tracked : TRACKED.values()) {
+            if (tracked.cachedBake == null || tracked.maxBX < tracked.minBX) {
+                continue;
+            }
+            out.add(new GhostBox(!tracked.present, tracked.minBX, tracked.minBY, tracked.minBZ,
+                    tracked.maxBX, tracked.maxBY, tracked.maxBZ));
+        }
+        return out;
     }
 
     /** Write-path probe: how many of each structure's cells are really in Voxy's store right now. */

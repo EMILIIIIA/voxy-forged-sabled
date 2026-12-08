@@ -88,4 +88,19 @@ public class VoxyClient {
     public static boolean disableSodiumChunkRender() {
         return false;// getOcclusionDebugState() != 0;
     }
+    /** Diagnostic ghost boxes (red = gone, blue = still tracked) so 'not drawn' and 'not there' differ. */
+    @SubscribeEvent
+    public static void onRenderLevelStage(final net.neoforged.neoforge.client.event.RenderLevelStageEvent event) {
+        if (event.getStage() != net.neoforged.neoforge.client.event.RenderLevelStageEvent.Stage.AFTER_TRANSLUCENT_BLOCKS
+                || !me.cortex.voxy.client.compat.sable.SableBridge.isPresent()) {
+            return;
+        }
+        final Minecraft minecraft = Minecraft.getInstance();
+        if (minecraft.level == null) {
+            return;
+        }
+        final net.minecraft.world.phys.Vec3 cam = event.getCamera().getPosition();
+        me.cortex.voxy.client.compat.sable.SableGhostDebug.render(event.getPoseStack(),
+                minecraft.renderBuffers().bufferSource(), cam.x, cam.y, cam.z, 0.0f);
+    }
 }
