@@ -57,4 +57,13 @@ final class SableServerRange {
         } catch (final Throwable ignored) {
         }
     }
+
+    /** Sable's current sub-level tracking range, or a sane fallback when it cannot be read. */
+    static double trackingRange() {
+        try {
+            return SableConfig.SUB_LEVEL_TRACKING_RANGE.getAsDouble();
+        } catch (final Throwable t) {
+            return 320.0;
+        }
+    }
 }

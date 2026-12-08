@@ -100,6 +100,10 @@ final class SableBaker {
         /** Bumped on every successful bake, compared with {@link #flushedVersion} to know when to write. */
         int cacheVersion;
         int flushedVersion = -1;
+        /** Version written to disk, so an unchanged ghost is not rewritten every 30 s. */
+        int savedVersion = -1;
+        /** Ticks spent close to the player while Sable did not know the structure. */
+        long goneTicks;
 
         Tracked(final UUID id) {
             this.id = id;
@@ -209,6 +213,66 @@ final class SableBaker {
                         + (tracked.cachedBake == null ? " (nothing was baked yet - no ghost)" : " - its LOD stays as a ghost"));
             }
         }
+
+        pruneProvenGoneGhosts(minecraft, interval);
+    }
+
+    /**
+     * Drops ghosts that are provably stale ("proven gone", the same idea the Xaero's-map Sable addon
+     * uses): when the player stands well inside Sable's own tracking range and Sable still does not
+     * know the structure, the structure is not merely out of sync - it is gone, so keeping a floating
+     * copy of it in the world is wrong. Terrain underneath is restored, so a removed ship does not
+     * leave an indestructible hull behind.
+     */
+    private static void pruneProvenGoneGhosts(final Minecraft minecraft, final int interval) {
+        if (engine == null || minecraft.player == null) {
+            return;
+        }
+        final int graceTicks = VoxyConfig.CONFIG.sableGhostProvenGoneTicks;
+        if (graceTicks <= 0) {
+            return;
+        }
+        final double radius = provenGoneRadius();
+        if (radius <= 0) {
+            return;
+        }
+        final java.util.Iterator<Map.Entry<UUID, Tracked>> iterator = TRACKED.entrySet().iterator();
+        while (iterator.hasNext()) {
+            final Tracked tracked = iterator.next().getValue();
+            if (tracked.present || tracked.cachedBake == null) {
+                tracked.goneTicks = 0;
+                continue;
+            }
+            final double[] pose = tracked.cachedPose;
+            if (pose == null) {
+                continue;
+            }
+            final double dx = pose[0] - minecraft.player.getX();
+            final double dy = pose[1] - minecraft.player.getY();
+            final double dz = pose[2] - minecraft.player.getZ();
+            if (dx * dx + dy * dy + dz * dz > radius * radius) {
+                tracked.goneTicks = 0;
+                continue;
+            }
+            tracked.goneTicks += interval;
+            if (tracked.goneTicks >= graceTicks) {
+                SableGhostRegistry.of(engine).dropShip(tracked.id);
+                iterator.remove();
+                Logger.info("[Voxy] Sable LOD: ghost " + tracked.id + " is gone from where it was left ("
+                        + (int) Math.sqrt(dx * dx + dy * dy + dz * dz) + " blocks away, no Sable structure) - removed");
+            }
+        }
+    }
+
+    /** How close the player must be for "Sable does not know it" to mean "it is gone". */
+    private static double provenGoneRadius() {
+        final int configured = VoxyConfig.CONFIG.sableGhostProvenGoneBlocks;
+        if (configured > 0) {
+            return configured;
+        }
+        // Default: comfortably inside Sable's own tracking range, so a structure that still existed
+        // would certainly have been re-sent by now.
+        return Math.max(32.0, Math.min(256.0, SableServerRange.trackingRange() - 32.0));
     }
 
     /** @return true when a bake happened (so the per-scan budget is consumed). */
@@ -713,19 +777,34 @@ final class SableBaker {
             out.add("probe: nothing tracked yet (no Sable structure has been seen)");
             return;
         }
+        final Minecraft minecraft = Minecraft.getInstance();
         for (final Tracked tracked : TRACKED.values()) {
+            final double[] pose = tracked.cachedPose;
+            final double distance = (pose == null || minecraft.player == null) ? -1 : Math.sqrt(
+                    (pose[0] - minecraft.player.getX()) * (pose[0] - minecraft.player.getX())
+                            + (pose[1] - minecraft.player.getY()) * (pose[1] - minecraft.player.getY())
+                            + (pose[2] - minecraft.player.getZ()) * (pose[2] - minecraft.player.getZ()));
+            final String where = distance < 0 ? "" : String.format(java.util.Locale.ROOT, ", dist=%.0f", distance);
             if (tracked.cachedBake == null) {
-                out.add("  " + tracked.id + ": no cached bake (bakes=" + tracked.bakes + ")");
+                out.add("  " + tracked.id + ": never captured (bakes=" + tracked.bakes + where + ")");
                 continue;
             }
-            final long present = SableGhostRegistry.of(engine).countCellsPresent(tracked.cachedBake.cellsBySection());
+            final String state;
+            if (tracked.present && !tracked.baked) {
+                state = "suppressed near field (Sable draws it; " + tracked.cachedBake.cellCount()
+                        + " cells cached, nothing written)";
+            } else if (!tracked.baked) {
+                state = "cached, waiting for the hand-over (versions=" + tracked.cacheVersion + "/" + tracked.flushedVersion + ")";
+            } else {
+                final long present = SableGhostRegistry.of(engine).countCellsPresent(tracked.cachedBake.cellsBySection());
+                state = present + "/" + tracked.cachedBake.cellCount() + " cells in the LOD store"
+                        + (present == 0 ? "  <-- written earlier but no longer there" : "");
+            }
             out.add("  " + tracked.id + (tracked.present ? " [tracked]" : " [ghost]")
-                    + ": " + present + "/" + tracked.cachedBake.cellCount() + " cells present in the LOD store"
+                    + ": " + state
                     + ", sections=" + tracked.cachedBake.cellsBySection().size()
-                    + ", baked=" + tracked.baked
                     + ", versions=" + tracked.cacheVersion + "/" + tracked.flushedVersion
-                    + ", pose=" + (tracked.cachedPose == null ? "?" : String.format(java.util.Locale.ROOT,
-                    "%.1f/%.1f/%.1f", tracked.cachedPose[0], tracked.cachedPose[1], tracked.cachedPose[2])));
+                    + where);
         }
     }
     static void appendStatus(final List<String> out) {
@@ -970,7 +1049,9 @@ final class SableBaker {
             long cellsWritten = 0;
             int written = 0;
             for (final Tracked tracked : TRACKED.values()) {
-                if (tracked.cachedBake == null || !tracked.baked) {
+                if (tracked.cachedBake == null || !tracked.baked
+                        || tracked.savedVersion == tracked.flushedVersion) {
+                    // Unchanged since the last save: do not rewrite the file every 30 s.
                     continue;
                 }
                 if (written >= MAX_PERSIST_SHIPS || cellsWritten > MAX_PERSIST_CELLS) {
@@ -1010,7 +1091,11 @@ final class SableBaker {
                 }
                 ship.put("sections", sections);
                 ships.add(ship);
+                tracked.savedVersion = tracked.flushedVersion;
                 written++;
+            }
+            if (written == 0) {
+                return;
             }
             root.put("ships", ships);
             final Path file = ghostsFile(loadedWorldId);
@@ -1080,6 +1165,7 @@ final class SableBaker {
                 tracked.cachedPose = pose;
                 tracked.cacheVersion++;
                 tracked.flushedVersion = tracked.cacheVersion;
+                tracked.savedVersion = tracked.flushedVersion;
                 tracked.baked = true;
                 tracked.present = false;
                 restored++;

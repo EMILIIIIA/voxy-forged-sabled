@@ -65,6 +65,8 @@ Config keys in `config/voxy-config.json`:
 | `sableMaxBlocksPerShip` | `200000` | structures above this are skipped with a warning |
 | `sableServerRangeBlocks` | `0` | integrated server only: raise Sable's `sub_level_tracking_range` to at least this many blocks while a world is open (in memory only, restored on exit) |
 | `sableGhostPersist` | `true` | keep captured ghosts across world reloads (`voxysable/ghosts-<world>.nbt`), so a ship Sable unloaded is still drawn after a restart |
+| `sableGhostProvenGoneBlocks` | `0` | `0` = derive from Sable's tracking range (capped at 256); within this distance an unknown ghost counts as gone |
+| `sableGhostProvenGoneTicks` | `200` | how long that has to hold before the ghost is dropped and the terrain restored (`0` = never) |
 
 How far a ghost can be baked depends on what the client actually receives: Sable only syncs sub-levels
 inside its `sub_level_tracking_range` (server side, `config/sable-common.toml`, default `320` blocks). Raise
