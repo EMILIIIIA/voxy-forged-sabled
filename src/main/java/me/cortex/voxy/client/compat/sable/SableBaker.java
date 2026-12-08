@@ -96,6 +96,7 @@ final class SableBaker {
         if (minecraft.level == null) {
             return;
         }
+        SableServerRange.tick(minecraft);
         ClientSubLevelContainer container;
         try {
             container = SubLevelContainer.getContainer(minecraft.level);
@@ -707,6 +708,7 @@ final class SableBaker {
     }
 
     static void onLevelUnload() {
+        SableServerRange.restore();
         TRACKED.clear();
         engine = null;
         biomeId = -1;

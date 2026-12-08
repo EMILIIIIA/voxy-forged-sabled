@@ -134,6 +134,11 @@ public class VoxyConfig {
     public int sableMaxBakesPerScan = 2;
     // Safety valve: skip (and warn about) structures bigger than this many blocks.
     public int sableMaxBlocksPerShip = 200000;
+    // Integrated-server only: raise Sable's sub_level_tracking_range to at least this many blocks while a
+    // world is open, so Sable streams structures out far enough for the LOD bridge to bake them. The
+    // config file is untouched and the original value comes back on world exit. 0 = leave Sable alone.
+    // Costs are Sable's own: a bigger range means more loaded sub-levels, physics and network traffic.
+    public int sableServerRangeBlocks = 0;
 
     private static VoxyConfig loadOrCreate() {
         if (VoxyCommon.isAvailable()) {
@@ -210,6 +215,7 @@ public class VoxyConfig {
         this.sableBakeIntervalTicks = Math.clamp(this.sableBakeIntervalTicks, 1, 600);
         this.sableMaxBakesPerScan = Math.clamp(this.sableMaxBakesPerScan, 1, 64);
         this.sableMaxBlocksPerShip = Math.clamp(this.sableMaxBlocksPerShip, 1024, 4_000_000);
+        this.sableServerRangeBlocks = Math.clamp(this.sableServerRangeBlocks, 0, 16384);
     }
 
     public int getLodRenderDistanceBlocks() {

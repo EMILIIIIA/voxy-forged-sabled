@@ -58,11 +58,14 @@ Config keys in `config/voxy-config.json`:
 | `sableBakeIntervalTicks` | `20` | how often poses are checked / structures re-baked |
 | `sableMaxBakesPerScan` | `2` | bake budget per scan, so a big fleet cannot stall the client |
 | `sableMaxBlocksPerShip` | `200000` | structures above this are skipped with a warning |
+| `sableServerRangeBlocks` | `0` | integrated server only: raise Sable's `sub_level_tracking_range` to at least this many blocks while a world is open (in memory only, restored on exit) |
 
 How far a ghost can be baked depends on what the client actually receives: Sable only syncs sub-levels
 inside its `sub_level_tracking_range` (server side, `config/sable-common.toml`, default `320` blocks). Raise
 that (and, on a dedicated server, keep the client and server configuration in sync) to feed the LOD farther
-out.
+out - or set `sableServerRangeBlocks` on a singleplayer/LAN world and let Voxy raise it for you while you
+play. Note that Sable's costs grow with the range: more structures stay loaded, keep simulating physics and
+keep using network bandwidth.
 
 ## Screenshots
 
