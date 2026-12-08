@@ -82,9 +82,19 @@ final class SableBaker {
         double lastError;
         long nextForcedBake;
         int bakes;
+        /** Latest bake, kept in memory while the structure is still known to the client. */
+        SableGhostRegistry.ShipBake cachedBake;
+        double[] cachedPose;
+        /** Bumped on every successful bake, compared with {@link #flushedVersion} to know when to write. */
+        int cacheVersion;
+        int flushedVersion = -1;
 
         Tracked(final UUID id) {
             this.id = id;
+        }
+
+        boolean cacheIsFresh() {
+            return this.cachedBake != null && this.flushedVersion != this.cacheVersion;
         }
     }
 
@@ -171,9 +181,13 @@ final class SableBaker {
             }
             tracked.missingScans++;
             if (tracked.missingScans >= Math.max(2, 200 / interval)) {
+                // Sable deleted the client-side sub-level. This is the moment the ghost has to go
+                // live: write the last bake we managed to capture while it was still here.
+                flushCache(tracked);
                 SableGhostRegistry.of(engine).markRemoved(tracked.id);
                 tracked.present = false;
-                Logger.info("[Voxy] Sable structure " + tracked.id + " is no longer tracked - its LOD stays as a ghost");
+                Logger.info("[Voxy] Sable structure " + tracked.id + " left the client"
+                        + (tracked.cachedBake == null ? " (nothing was baked yet - no ghost)" : " - its LOD stays as a ghost"));
             }
         }
     }
@@ -185,38 +199,59 @@ final class SableBaker {
         final double distance = horizontalDistanceSq(minecraft, pose);
         final double minChunks = effectiveMinChunks(minecraft);
         final double minDistance = minChunks * 16.0;
+        final double dropDistance = Math.max(1.0, minChunks - 2.0) * 16.0;
         final double maxDistance = VoxyConfig.CONFIG.sableBakeMaxChunks > 0
                 ? (double) VoxyConfig.CONFIG.sableBakeMaxChunks * 16.0
                 : Double.MAX_VALUE;
+        final long now = minecraft.level.getGameTime();
 
-        final boolean shouldBake = distance >= minDistance * minDistance && distance <= maxDistance * maxDistance;
-        if (!shouldBake) {
-            // Two chunks of hysteresis so a structure hovering on the boundary is not
-            // baked/dropped/baked every scan.
-            final double dropDistance = Math.max(1.0, minChunks - 2.0) * 16.0;
-            if (tracked.baked && distance < dropDistance * dropDistance) {
-                // Sable renders it normally at this range: drop the ghost so the two never
-                // overlap. It is re-baked as soon as it leaves the near field again.
+        // 1) Always keep a fresh bake in memory while the client still knows the structure. This is
+        //    the part that makes the bridge work at all: Sable deletes the client-side sub-level the
+        //    moment it leaves the player's range, so baking only "out there" would always be too
+        //    late. The bake is NOT written to the world yet - that only happens once the structure
+        //    is handed over (or disappears), which is what keeps it from double-drawing at close
+        //    range.
+        boolean didWork = false;
+        if (!tracked.tooBig && bakesThisScan < maxBakes && distance <= maxDistance * maxDistance) {
+            final boolean due = tracked.cachedBake == null
+                    || !samePose(tracked.cachedPose, pose)
+                    || now >= tracked.nextForcedBake;
+            if (due && bakeToCache(subLevel, pose, tracked)) {
+                tracked.nextForcedBake = now + Math.max(200L, VoxyConfig.CONFIG.sableBakeIntervalTicks * 10L);
+                didWork = true;
+            }
+        }
+
+        // 2) Near field: Sable's own renderer draws it, so there must be no ghost. Two chunks of
+        //    hysteresis so a structure hovering on the boundary does not flicker in and out.
+        if (distance < dropDistance * dropDistance) {
+            if (tracked.baked) {
                 SableGhostRegistry.of(engine).dropShip(id);
                 tracked.baked = false;
             }
-            return false;
+            return didWork;
         }
-        if (tracked.tooBig || bakesThisScan >= maxBakes) {
-            return false;
+
+        // 3) Past the hand-over point: show the cached bake as LOD.
+        if (distance >= minDistance * minDistance) {
+            flushCache(tracked);
         }
-        // Rebake when the pose moved, and also periodically even if it did not: Sable streams the
-        // blocks of a structure in over several ticks, so a bake that ran too early would keep a
-        // half-built ghost forever.
-        final long now = minecraft.level.getGameTime();
-        if (tracked.baked && !poseChanged(tracked.pose, pose) && now < tracked.nextForcedBake) {
-            return false;
+        return didWork;
+    }
+
+    /** Writes the cached bake into Voxy's world storage (idempotent until the next bake). */
+    private static void flushCache(final Tracked tracked) {
+        if (!tracked.cacheIsFresh()) {
+            return;
         }
-        final boolean baked = bake(subLevel, pose, tracked);
-        if (baked) {
-            tracked.nextForcedBake = now + Math.max(200L, VoxyConfig.CONFIG.sableBakeIntervalTicks * 10L);
-        }
-        return baked;
+        SableGhostRegistry.of(engine).setShipBlocks(tracked.id, tracked.cachedBake, tracked.cachedPose, tracked.present);
+        tracked.flushedVersion = tracked.cacheVersion;
+        tracked.baked = true;
+        tracked.pose = tracked.cachedPose;
+    }
+
+    private static boolean samePose(final double[] previous, final Pose3dc pose) {
+        return !poseChanged(previous, pose);
     }
 
     private static double effectiveMinChunks(final Minecraft minecraft) {
@@ -266,7 +301,7 @@ final class SableBaker {
     // Bake
     // ---------------------------------------------------------------------------------------------
 
-    private static boolean bake(final ClientSubLevel subLevel, final Pose3dc pose, final Tracked tracked) {
+    private static boolean bakeToCache(final ClientSubLevel subLevel, final Pose3dc pose, final Tracked tracked) {
         final LevelPlot plot = subLevel.getPlot();
         if (plot == null) {
             if (!warnedNoPlot) {
@@ -324,14 +359,15 @@ final class SableBaker {
         }
 
         final SableGhostRegistry.ShipBake bake = builder.build();
-        SableGhostRegistry.of(engine).setShipBlocks(tracked.id, bake, poseArray(pose), true);
-        tracked.pose = poseArray(pose);
-        tracked.baked = true;
+        tracked.cachedBake = bake;
+        tracked.cachedPose = poseArray(pose);
+        tracked.cacheVersion++;
         tracked.bakes++;
         if (tracked.bakes == 1 || tracked.bakes % 50 == 0) {
             Logger.info("[Voxy] Sable LOD: baked " + blocks + " blocks of " + tracked.id
                     + " into " + bake.cellsBySection().size() + " sections in "
-                    + ((System.nanoTime() - start) / 1_000_000) + " ms");
+                    + ((System.nanoTime() - start) / 1_000_000) + " ms"
+                    + (tracked.baked ? " (live ghost)" : " (cached, ghost not shown yet)"));
         }
         return true;
     }
@@ -664,6 +700,10 @@ final class SableBaker {
             if (tracked != null) {
                 line.append(" baked=").append(tracked.baked)
                         .append(" present=").append(tracked.present)
+                        .append(" cached=").append(tracked.cachedBake != null
+                                ? tracked.cachedBake.cellCount() + " cells"
+                                : "none")
+                        .append(" versions=").append(tracked.cacheVersion).append("/").append(tracked.flushedVersion)
                         .append(" offset=").append(String.format(java.util.Locale.ROOT, "%.0f/%.0f", tracked.offsetX, tracked.offsetZ))
                         .append(" bakes=").append(tracked.bakes);
                 if (tracked.offsetFailures > 0) {
@@ -674,6 +714,19 @@ final class SableBaker {
                 line.append(" (not tracked yet)");
             }
             out.add(line.toString());
+        }
+
+        // Ghosts: structures Sable no longer sends, but whose bake is still in the LOD store.
+        int ghosts = 0;
+        for (final Tracked tracked : TRACKED.values()) {
+            if (tracked.present || ghosts++ >= 5) {
+                continue;
+            }
+            out.add("  ghost " + tracked.id
+                    + " cached=" + (tracked.cachedBake != null ? tracked.cachedBake.cellCount() + " cells" : "none")
+                    + " versions=" + tracked.cacheVersion + "/" + tracked.flushedVersion
+                    + " bakes=" + tracked.bakes
+                    + (tracked.cachedBake == null ? "  <-- nothing was captured before it left" : ""));
         }
     }
 
@@ -695,6 +748,7 @@ final class SableBaker {
         }
         for (final Tracked tracked : TRACKED.values()) {
             tracked.baked = false;
+            tracked.flushedVersion = tracked.cacheVersion;
         }
         return sections;
     }
@@ -705,6 +759,9 @@ final class SableBaker {
             tracked.pose = null;
             tracked.tooBig = false;
             tracked.offsetFailures = 0;
+            tracked.cachedBake = null;
+            tracked.cachedPose = null;
+            tracked.flushedVersion = -1;
         }
         lastScanTick = -1_000_000L;
     }
@@ -740,7 +797,8 @@ final class SableBaker {
             final Tracked tracked = TRACKED.computeIfAbsent(id, Tracked::new);
             try {
                 final Pose3dc pose = subLevel.renderPose();
-                if (pose != null && bake(subLevel, pose, tracked)) {
+                if (pose != null && bakeToCache(subLevel, pose, tracked)) {
+                    flushCache(tracked);
                     baked++;
                 }
             } catch (final Throwable t) {
