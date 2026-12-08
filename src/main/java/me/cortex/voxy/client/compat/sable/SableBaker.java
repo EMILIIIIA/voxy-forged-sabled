@@ -341,23 +341,69 @@ final class SableBaker {
         final long start = System.nanoTime();
         final BakeCursor cursor = new BakeCursor(builder, mapper, biome, pose, tracked, maxBlocks);
 
-        chunkLoop:
-        for (final PlotChunkHolder holder : plot.getLoadedChunks()) {
-            final LevelChunk chunk;
-            try {
-                chunk = holder.getChunk();
-            } catch (final Throwable t) {
-                continue;
-            }
-            if (chunk == null) {
-                continue;
-            }
-            try {
-                if (!bakeChunk(chunk, cursor)) {
-                    break chunkLoop;
+        int chunksRead = 0;
+        int holdersSeen = 0;
+        java.util.Collection<PlotChunkHolder> holders;
+        try {
+            holders = plot.getLoadedChunks();
+        } catch (final Throwable t) {
+            holders = java.util.Collections.emptyList();
+        }
+        if (holders != null) {
+            holdersSeen = holders.size();
+            for (final PlotChunkHolder holder : holders) {
+                final LevelChunk chunk;
+                try {
+                    chunk = holder.getChunk();
+                } catch (final Throwable t) {
+                    continue;
                 }
-            } catch (final Throwable t) {
-                Logger.warn("[Voxy] Sable LOD: could not read a plot chunk (" + t + ")");
+                if (chunk == null) {
+                    continue;
+                }
+                chunksRead++;
+                try {
+                    if (!bakeChunk(chunk, cursor)) {
+                        break;
+                    }
+                } catch (final Throwable t) {
+                    Logger.warn("[Voxy] Sable LOD: could not read a plot chunk (" + t + ")");
+                }
+            }
+        }
+
+        // Some Sable builds keep the holder list server-side only, so fall back to walking the plot's
+        // chunk rectangle and asking for chunks directly (bounded, most lookups return null).
+        if (chunksRead == 0) {
+            final ChunkPos min = plot.getChunkMin();
+            final ChunkPos max = plot.getChunkMax();
+            if (min != null && max != null) {
+                int budget = 8192;
+                walk:
+                for (int cx = min.x; cx <= max.x; cx++) {
+                    for (int cz = min.z; cz <= max.z; cz++) {
+                        if (--budget < 0) {
+                            break walk;
+                        }
+                        final LevelChunk chunk;
+                        try {
+                            chunk = plot.getChunk(new ChunkPos(cx, cz));
+                        } catch (final Throwable t) {
+                            continue;
+                        }
+                        if (chunk == null) {
+                            continue;
+                        }
+                        chunksRead++;
+                        try {
+                            if (!bakeChunk(chunk, cursor)) {
+                                break walk;
+                            }
+                        } catch (final Throwable t) {
+                            Logger.warn("[Voxy] Sable LOD: could not read a plot chunk (" + t + ")");
+                        }
+                    }
+                }
             }
         }
 
@@ -371,6 +417,12 @@ final class SableBaker {
             return false;
         }
         if (blocks == 0) {
+            if (tracked.bakes == 0) {
+                Logger.warn("[Voxy] Sable LOD: no blocks found for " + tracked.id
+                        + " (plot holders=" + holdersSeen + ", chunks read=" + chunksRead
+                        + ", non-empty sections=" + cursor.sections
+                        + ", plotChunks=" + plot.getChunkMin() + ".." + plot.getChunkMax() + ")");
+            }
             return false;
         }
         if (!validateBounds(subLevel, cursor, tracked)) {
@@ -448,6 +500,7 @@ final class SableBaker {
         final Tracked tracked;
         final int maxBlocks;
         int blocks;
+        int sections;
         boolean overflow;
         int minX = Integer.MAX_VALUE;
         int minY = Integer.MAX_VALUE;
@@ -488,6 +541,7 @@ final class SableBaker {
             if (section == null || section.hasOnlyAir()) {
                 continue;
             }
+            cursor.sections++;
             final int sectionY = (minSection + sectionIndex) << 4;
             for (int y = 0; y < 16; y++) {
                 for (int z = 0; z < 16; z++) {
@@ -649,6 +703,31 @@ final class SableBaker {
                 pose.orientation().x(), pose.orientation().y(), pose.orientation().z(), pose.orientation().w()};
     }
 
+    /** Write-path probe: how many of each structure's cells are really in Voxy's store right now. */
+    static void appendProbe(final List<String> out) {
+        if (engine == null) {
+            out.add("probe: no Voxy engine for this level");
+            return;
+        }
+        if (TRACKED.isEmpty()) {
+            out.add("probe: nothing tracked yet (no Sable structure has been seen)");
+            return;
+        }
+        for (final Tracked tracked : TRACKED.values()) {
+            if (tracked.cachedBake == null) {
+                out.add("  " + tracked.id + ": no cached bake (bakes=" + tracked.bakes + ")");
+                continue;
+            }
+            final long present = SableGhostRegistry.of(engine).countCellsPresent(tracked.cachedBake.cellsBySection());
+            out.add("  " + tracked.id + (tracked.present ? " [tracked]" : " [ghost]")
+                    + ": " + present + "/" + tracked.cachedBake.cellCount() + " cells present in the LOD store"
+                    + ", sections=" + tracked.cachedBake.cellsBySection().size()
+                    + ", baked=" + tracked.baked
+                    + ", versions=" + tracked.cacheVersion + "/" + tracked.flushedVersion
+                    + ", pose=" + (tracked.cachedPose == null ? "?" : String.format(java.util.Locale.ROOT,
+                    "%.1f/%.1f/%.1f", tracked.cachedPose[0], tracked.cachedPose[1], tracked.cachedPose[2])));
+        }
+    }
     static void appendStatus(final List<String> out) {
         out.add("tracked structures: " + TRACKED.size() + " (client side)");
         if (engine != null) {

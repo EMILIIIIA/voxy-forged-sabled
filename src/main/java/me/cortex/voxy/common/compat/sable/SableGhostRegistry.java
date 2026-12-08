@@ -384,6 +384,57 @@ public final class SableGhostRegistry {
         return String.format(java.util.Locale.ROOT, "%.1f/%.1f/%.1f", pose[0], pose[1], pose[2]);
     }
 
+    /** Decodes a packed section key back into {@code {x, y, z}} (16&sup3; section coordinates). */
+    public static int[] decodeSectionKey(final long key) {
+        return new int[]{unkeyX(key), unkeyY(key), unkeyZ(key)};
+    }
+
+    /**
+     * How many of the given cells are actually present in the world right now. This is a write-path
+     * probe: it reads the engine back without involving the renderer, so "ghost written but not drawn"
+     * can be told apart from "ghost never written".
+     */
+    public long countCellsPresent(final Map<Long, Long2LongOpenHashMap> cellsBySection) {
+        long present = 0;
+        int examined = 0;
+        for (final Map.Entry<Long, Long2LongOpenHashMap> entry : cellsBySection.entrySet()) {
+            if (examined++ >= 512) {
+                break;
+            }
+            final long key = entry.getKey();
+            final int sx = unkeyX(key);
+            final int sy = unkeyY(key);
+            final int sz = unkeyZ(key);
+            final WorldSection worldSection;
+            try {
+                worldSection = this.engine.acquireIfExists(0, sx >> 1, sy >> 1, sz >> 1);
+            } catch (final IllegalStateException e) {
+                return present;
+            }
+            if (worldSection == null) {
+                continue;
+            }
+            try {
+                final long[] full = worldSection.copyData();
+                final int ox = (sx & 1) * 16;
+                final int oy = (sy & 1) * 16;
+                final int oz = (sz & 1) * 16;
+                for (final Long2LongMap.Entry cell : entry.getValue().long2LongEntrySet()) {
+                    final int idx = (int) cell.getLongKey();
+                    final int lx = idx & 15;
+                    final int lz = (idx >> 4) & 15;
+                    final int ly = (idx >> 8) & 15;
+                    if (full[WorldSection.getIndex(ox + lx, oy + ly, oz + lz)] == cell.getLongValue()) {
+                        present++;
+                    }
+                }
+            } finally {
+                worldSection.release();
+            }
+        }
+        return present;
+    }
+
     // ---------------------------------------------------------------------------------------------
     // Helpers
     // ---------------------------------------------------------------------------------------------

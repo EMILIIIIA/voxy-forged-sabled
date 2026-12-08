@@ -152,6 +152,20 @@ public final class SableBridge {
         }
     }
 
+    /** Write-path probe: is each structure's ghost actually in Voxy's store (renderer not involved)? */
+    public static List<String> probe() {
+        final List<String> out = new ArrayList<>();
+        if (!isPresent()) {
+            out.add("Sable: not installed");
+            return out;
+        }
+        try {
+            SableBaker.appendProbe(out);
+        } catch (final Throwable t) {
+            out.add("probe failed: " + t);
+        }
+        return out;
+    }
     /** Writes the captured ghosts of this world to disk right now. */
     public static void saveGhosts() {
         if (!isPresent()) {
