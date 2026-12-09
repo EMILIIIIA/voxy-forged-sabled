@@ -1131,6 +1131,23 @@ final class SableBaker {
 
     /** Write-path probe: how many of each structure's cells are really in Voxy's store right now. */
     /** Asks the renderer to own every top-level node the ghost touches (render thread drains these). */
+    /** Same as requestNodes but without the rate limit; returns how many keys were queued. */
+    private static int requestNodesNow(final Tracked tracked) {
+        if (tracked.maxBX < tracked.minBX) {
+            return 0;
+        }
+        int count = 0;
+        for (int x = tracked.minBX >> 9; x <= tracked.maxBX >> 9; x++) {
+            for (int y = tracked.minBY >> 9; y <= tracked.maxBY >> 9; y++) {
+                for (int z = tracked.minBZ >> 9; z <= tracked.maxBZ >> 9; z++) {
+                    PENDING_NODES.add(me.cortex.voxy.common.world.WorldEngine.getWorldSectionId(4, x, y, z));
+                    count++;
+                }
+            }
+        }
+        return count;
+    }
+
     private static void requestNodes(final Tracked tracked) {
         final Minecraft minecraft = Minecraft.getInstance();
         final long now = minecraft.level == null ? 0 : minecraft.level.getGameTime();
@@ -1306,6 +1323,21 @@ final class SableBaker {
     }
 
     /** Diagnostics: per-ghost router watch state, i.e. whether Voxy would react to its sections. */
+    /** Forces a rebuild of every node a ghost touches (remove now, add next frame). */
+    static java.util.List<String> rebuildGhostNodes() {
+        final java.util.List<String> out = new java.util.ArrayList<>();
+        int nodes = 0;
+        for (final Tracked tracked : TRACKED.values()) {
+            if (tracked.cachedBake == null) {
+                continue;
+            }
+            tracked.lastNodeRequestTick = 0;
+            nodes += requestNodesNow(tracked);
+        }
+        out.add("rebuild: " + nodes + " node(s) queued, wait a second and check again");
+        return out;
+    }
+
     static java.util.List<String> why() {
         final java.util.List<String> out = new java.util.ArrayList<>();
         final var vrs = me.cortex.voxy.client.core.IGetVoxyRenderSystem.getNullable();

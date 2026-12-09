@@ -41,7 +41,19 @@ public final class SableBridge {
         return present;
     }
 
-    /** Diagnostics: whether Voxy watches the ghosts' sections. */
+    /** Forces a rebuild of the nodes the ghosts live in. */
+    public static java.util.List<String> rebuildGhostNodes() {
+        if (!isPresent() || disabledAfterFailure || !VoxyConfig.CONFIG.sableCompat) {
+            return java.util.List.of("rebuild: Sable bridge is not active");
+        }
+        try {
+            return SableBaker.rebuildGhostNodes();
+        } catch (final Throwable t) {
+            return java.util.List.of("rebuild failed: " + t);
+        }
+    }
+
+    /** Diagnostics: whether Voxy watches the ghosts'' sections. */
     public static java.util.List<String> why() {
         if (!isPresent() || disabledAfterFailure || !VoxyConfig.CONFIG.sableCompat) {
             return java.util.List.of("why: Sable bridge is not active");
