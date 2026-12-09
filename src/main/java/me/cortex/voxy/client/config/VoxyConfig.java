@@ -154,17 +154,11 @@ public class VoxyConfig {
     public boolean sableGhostDebugBoxes = true;
     // Draw the ghost hulls directly instead of relying on Voxy's LOD section renderer (which, in
     // testing, kept the captured cells in its store but did not draw some of them).
-    // How captured ghosts are displayed: "voxy" = written into the LOD store and drawn by Voxy (native
-    // look, but a freshly written ghost only shows up once Voxy rebuilds that part of its node tree),
-    // "hull" = drawn by the bridge itself (immediate, flat colour, no textures), "both" = both.
-    public String sableGhostRenderMode = "both";
-    // Legacy switch, kept for older configs: equivalent to sableGhostRenderMode = "voxy"/"hull".
-    public boolean sableGhostHull = true;
-    // In "both" mode the bridge's own hull covers the hand-over window and then steps aside:
-    // Voxy needs a while to rebuild the render tree before it draws a freshly written ghost, and
-    // during that window nothing would be visible otherwise. 0 = keep the hull forever.
-    public int sableGhostHullHoldSeconds = 15;
-
+    // Fallback display: when Sable stops drawing a structure but Voxy has not taken over yet (Sable
+    // culls earlier than the vanilla/LOD boundary, and per structure), the bridge can draw its own
+    // flat-coloured hull to fill that band. Off by default - the ghost is then shown by Voxy only,
+    // which means the few-block band between "Sable stopped drawing" and "Voxy starts" stays empty.
+    public boolean sableGhostHullFallback = false;
     private static VoxyConfig loadOrCreate() {
         if (VoxyCommon.isAvailable()) {
             var path = getConfigPath();
@@ -243,16 +237,7 @@ public class VoxyConfig {
         this.sableServerRangeBlocks = Math.clamp(this.sableServerRangeBlocks, 0, 16384);
         this.sableGhostPruneBlocks = Math.clamp(this.sableGhostPruneBlocks, 0, 4096);
         this.sableGhostPruneTicks = Math.clamp(this.sableGhostPruneTicks, 0, 20 * 600);
-        if (this.sableGhostRenderMode == null) {
-            this.sableGhostRenderMode = "voxy";
-        }
-        this.sableGhostRenderMode = this.sableGhostRenderMode.toLowerCase(java.util.Locale.ROOT);
-        if (!this.sableGhostRenderMode.equals("voxy") && !this.sableGhostRenderMode.equals("hull")
-                && !this.sableGhostRenderMode.equals("both")) {
-            this.sableGhostRenderMode = "voxy";
-        }
         this.sableGhostDebugBoxes = false;
-        this.sableGhostHullHoldSeconds = Math.clamp(this.sableGhostHullHoldSeconds, 0, 600);
     }
 
     public int getLodRenderDistanceBlocks() {

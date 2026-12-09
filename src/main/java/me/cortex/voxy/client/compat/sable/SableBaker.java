@@ -428,8 +428,6 @@ final class SableBaker {
         }
         SableGhostRegistry.of(engine).setShipBlocks(tracked.id, bake, pose, tracked.present);
         SableGhostRenderer.build(tracked.id, bake.cellsBySection(), engine.getMapper());
-        tracked.hullUntil = Minecraft.getInstance().level == null ? 0
-                : Minecraft.getInstance().level.getGameTime() + VoxyConfig.CONFIG.sableGhostHullHoldSeconds * 20L;
         tracked.flushedVersion = tracked.cacheVersion;
         tracked.baked = true;
         tracked.pose = pose;
@@ -999,21 +997,11 @@ final class SableBaker {
 
     /** Whether the bridge's own hull should be drawn for this ghost right now. */
     static boolean hullVisible(final UUID id) {
-        final String mode = VoxyConfig.CONFIG.sableGhostRenderMode;
-        if (mode.equals("hull")) {
-            return true;
-        }
-        if (!mode.equals("both")) {
+        if (!VoxyConfig.CONFIG.sableGhostHullFallback) {
             return false;
         }
         final Tracked tracked = TRACKED.get(id);
-        if (tracked == null) {
-            return false;
-        }
-        // Sable stopped drawing this structure (or dropped it entirely): the hull has to cover the
-        // band where neither Sable nor Voxy draws anything. Once Sable draws it again, the hull goes
-        // away so the two never overlap.
-        return !tracked.sableDrawing;
+        return tracked != null && !tracked.sableDrawing;
     }
 
     static List<GhostBox> ghostBoxes() {
