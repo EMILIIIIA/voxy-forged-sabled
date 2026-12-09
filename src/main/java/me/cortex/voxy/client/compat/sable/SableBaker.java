@@ -432,6 +432,15 @@ final class SableBaker {
         }
         SableGhostRegistry.of(engine).setShipBlocks(tracked.id, bake, pose, tracked.present);
         SableGhostRenderer.build(tracked.id, bake.cellsBySection(), engine.getMapper());
+        if (tracked.maxBX >= tracked.minBX && pose != null) {
+            final double cx = (tracked.minBX + tracked.maxBX) * 0.5;
+            final double cz = (tracked.minBZ + tracked.maxBZ) * 0.5;
+            final double off = Math.sqrt((cx - pose[0]) * (cx - pose[0]) + (cz - pose[2]) * (cz - pose[2]));
+            if (off > 48.0) {
+                Logger.warn("[Voxy] Sable LOD: ghost " + tracked.id + " is " + (int) off
+                        + " blocks away from its pose - the capture or its transform is wrong");
+            }
+        }
         tracked.flushedVersion = tracked.cacheVersion;
         tracked.baked = true;
         tracked.pose = pose;
@@ -1106,6 +1115,15 @@ final class SableBaker {
     }
 
     /** Write-path probe: how many of each structure's cells are really in Voxy's store right now. */
+    static void appendStatus(final List<String> out) {
+        out.add("bakes: " + bakeCount + ", avg " + String.format(java.util.Locale.ROOT, "%.2f", bakeCount == 0 ? 0.0 : bakeNanos / 1.0e6 / bakeCount)
+                + " ms, max " + String.format(java.util.Locale.ROOT, "%.2f", bakeMaxNanos / 1.0e6) + " ms");
+        out.add("tracked structures: " + TRACKED.size() + " (client side)");
+        if (engine != null) {
+            out.addAll(SableGhostRegistry.of(engine).describe());
+        }
+    }
+
     static void appendProbe(final List<String> out) {
         if (engine == null) {
             out.add("probe: no Voxy engine for this level");
@@ -1123,37 +1141,34 @@ final class SableBaker {
                             + (pose[1] - minecraft.player.getY()) * (pose[1] - minecraft.player.getY())
                             + (pose[2] - minecraft.player.getZ()) * (pose[2] - minecraft.player.getZ()));
             final String where = distance < 0 ? "" : String.format(java.util.Locale.ROOT, ", dist=%.0f", distance);
+            final String bbox = tracked.maxBX < tracked.minBX ? "" : String.format(java.util.Locale.ROOT,
+                    ", bbox=%d..%d/%d..%d/%d..%d", tracked.minBX, tracked.maxBX, tracked.minBY,
+                    tracked.maxBY, tracked.minBZ, tracked.maxBZ);
+            final String flags = ", sable=" + (tracked.sableDrawing ? "drawing" : "idle")
+                    + ", hull=" + (hullVisible(tracked.id) ? "on" : "off")
+                    + ", baked=" + tracked.baked + ", versions=" + tracked.cacheVersion + "/" + tracked.flushedVersion;
             if (tracked.cachedBake == null) {
-                out.add("  " + tracked.id + ": never captured (bakes=" + tracked.bakes + where + ")");
+                out.add("  " + tracked.id + ": never captured (bakes=" + tracked.bakes + flags + where + ")");
                 continue;
             }
             final String state;
             if (tracked.present && !tracked.baked) {
-                state = "suppressed near field (Sable draws it; " + tracked.cachedBake.cellCount()
-                        + " cells cached, nothing written)";
+                state = "suppressed near field (" + tracked.cachedBake.cellCount() + " cells cached, nothing written)";
             } else if (!tracked.baked) {
-                state = "cached, waiting for the hand-over (versions=" + tracked.cacheVersion + "/" + tracked.flushedVersion + ")";
+                state = "cached, waiting for the hand-over";
             } else {
                 final long present = SableGhostRegistry.of(engine).countCellsPresent(tracked.cachedBake.cellsBySection());
                 state = present + "/" + tracked.cachedBake.cellCount() + " cells in the LOD store"
                         + (present == 0 ? "  <-- written earlier but no longer there" : "");
             }
-            out.add("  " + tracked.id + (tracked.present ? " [tracked]" : " [ghost]")
-                    + ": " + state
-                    + ", sections=" + tracked.cachedBake.cellsBySection().size()
-                    + ", versions=" + tracked.cacheVersion + "/" + tracked.flushedVersion
-                    + where);
+            out.add("  " + tracked.id + (tracked.present ? " [tracked]" : " [ghost]") + ": " + state
+                    + ", sections=" + tracked.cachedBake.cellsBySection().size() + flags + bbox + where);
         }
-    }
-    static void appendStatus(final List<String> out) {
-        out.add("bakes: " + bakeCount + ", avg " + String.format(java.util.Locale.ROOT, "%.2f", bakeCount == 0 ? 0.0 : bakeNanos / 1.0e6 / bakeCount)
-                + " ms, max " + String.format(java.util.Locale.ROOT, "%.2f", bakeMaxNanos / 1.0e6) + " ms");
         out.add("tracked structures: " + TRACKED.size() + " (client side)");
         if (engine != null) {
             out.addAll(SableGhostRegistry.of(engine).describe());
         }
     }
-
     /**
      * Dumps everything needed to tell why a structure is or is not baking: the pose, Sable's own
      * world-space bounds, the plot chunk range, which coordinate space was chosen and the last
