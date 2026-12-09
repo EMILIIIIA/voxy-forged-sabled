@@ -1200,7 +1200,7 @@ final class SableBaker {
                 continue;
             }
             final double[] pose = tracked.cachedPose;
-            return testBlobAt(8, (int) Math.floor(pose[0]) - 4, (int) Math.floor(pose[1]) - 4,
+            return testBlobAt(8, (int) Math.floor(pose[0]) - 4, (int) Math.floor(pose[1]) + 20,
                     (int) Math.floor(pose[2]) - 4);
         }
         return java.util.List.of("blobhere: no ghost to place it at");
