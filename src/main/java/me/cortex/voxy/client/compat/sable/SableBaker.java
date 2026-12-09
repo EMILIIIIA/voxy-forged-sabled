@@ -1151,13 +1151,29 @@ final class SableBaker {
 
     /** Render thread: forwards the pending node requests to Voxy. */
     static void drainNodeRequests() {
-        if (PENDING_NODES.isEmpty() && NEXT_FRAME_ADDS.isEmpty()) {
-            return;
-        }
         final var vrs = me.cortex.voxy.client.core.IGetVoxyRenderSystem.getNullable();
         if (vrs == null) {
             PENDING_NODES.clear();
             NEXT_FRAME_ADDS.clear();
+            return;
+        }
+        // Sample the watch state every frame, before the early exit: the queues are empty in the
+        // steady state, which is exactly when the diagnostics are interesting.
+        for (final Tracked tracked : TRACKED.values()) {
+            if (tracked.cachedBake == null) {
+                continue;
+            }
+            int watched = 0;
+            int total = 0;
+            for (final Long section : tracked.cachedBake.cellsBySection().keySet()) {
+                total++;
+                if (vrs.sableWatchState(section) != 0) {
+                    watched++;
+                }
+            }
+            WATCH_SUMMARY.put(tracked.id, watched + "/" + total + " sections watched");
+        }
+        if (PENDING_NODES.isEmpty() && NEXT_FRAME_ADDS.isEmpty()) {
             return;
         }
         Long key;
@@ -1175,20 +1191,6 @@ final class SableBaker {
             } else {
                 vrs.ensureSableNode(key);
             }
-        }
-        for (final Tracked tracked : TRACKED.values()) {
-            if (tracked.cachedBake == null) {
-                continue;
-            }
-            int watched = 0;
-            int total = 0;
-            for (final Long section : tracked.cachedBake.cellsBySection().keySet()) {
-                total++;
-                if (vrs.sableWatchState(section) != 0) {
-                    watched++;
-                }
-            }
-            WATCH_SUMMARY.put(tracked.id, watched + "/" + total + " sections watched");
         }
     }
 
