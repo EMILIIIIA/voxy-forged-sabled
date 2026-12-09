@@ -1189,7 +1189,9 @@ final class SableBaker {
                     final int sy = sign21((int) ((sectionKey >> 42) & 0x1FFFFF));
                     final int sz = sign21((int) ((sectionKey >> 21) & 0x1FFFFF));
                     try {
-                        final var section = engine.acquire(lvl, sx >> lvl, sy >> lvl, sz >> lvl);
+                        // Level n sections cover 32<<n blocks, and these keys are 16-block sectors:
+                        // the ancestor coordinate is sector >> (n + 1), not >> n.
+                        final var section = engine.acquire(lvl, sx >> (lvl + 1), sy >> (lvl + 1), sz >> (lvl + 1));
                         try {
                             vrs.forceSableChildChange(section);
                         } finally {
