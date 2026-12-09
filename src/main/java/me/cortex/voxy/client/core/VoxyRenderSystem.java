@@ -525,6 +525,17 @@ public class VoxyRenderSystem {
         this.nodeManager.forceAddTopLevel(pos);
     }
 
+    /**
+     * Feeds a world event in as if the section had just changed. This clears the geometry cache entry
+     * for it (which may hold an empty mesh built before the ghost existed) and, once the section is
+     * watched, asks for a fresh mesh. Render thread only.
+     */
+    public void forceSableWorldEvent(final me.cortex.voxy.common.world.WorldSection section) {
+        this.nodeManager.worldEvent(section,
+                me.cortex.voxy.common.world.WorldEngine.UPDATE_TYPE_BLOCK_BIT
+                        | me.cortex.voxy.common.world.WorldEngine.UPDATE_TYPE_CHILD_EXISTENCE_BIT, 0);
+    }
+
     /** Tells the node tree about a child that appeared without being watched. Render thread only. */
     public void forceSableChildChange(final me.cortex.voxy.common.world.WorldSection section) {
         this.nodeManager.forceChildChange(section);

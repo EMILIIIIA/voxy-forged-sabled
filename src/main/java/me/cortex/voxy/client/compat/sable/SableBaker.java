@@ -121,6 +121,8 @@ final class SableBaker {
         long lastBakeTick;
         long lastNodeRequestTick;
         long lastForcedChildTick;
+        int remeshAttempts;
+        long lastRemeshTick;
         double[] bakeVelocity;
         /** Sable still renders this structure itself right now. */
         boolean sableDrawing = true;
@@ -447,6 +449,7 @@ final class SableBaker {
         SableGhostRegistry.of(engine).setShipBlocks(tracked.id, bake, pose, tracked.present);
         SableGhostRenderer.build(tracked.id, bake.cellsBySection(), engine.getMapper());
         requestNodes(tracked);
+        tracked.remeshAttempts = 0;
         if (tracked.maxBX >= tracked.minBX && pose != null) {
             final double cx = (tracked.minBX + tracked.maxBX) * 0.5;
             final double cz = (tracked.minBZ + tracked.maxBZ) * 0.5;
@@ -1239,6 +1242,32 @@ final class SableBaker {
         Long key;
         // AsyncNodeManager.insertTopLevelNode rebuilds a node that already exists, so one ensure
         // call per node is enough; no remove/add pair and no frame straddling needed.
+        // The node rebuild only recreates the tree: a section whose mesh was baked while it was
+        // still empty keeps returning that empty mesh from the geometry cache. Feed a world event
+        // for each of the ghost's level-0 sections (a few times, a second apart) so the cache entry
+        // is dropped and a real mesh is built from the data that is in the store right now.
+        for (final Tracked tracked : TRACKED.values()) {
+            if (tracked.cachedBake == null || !tracked.baked || tracked.remeshAttempts >= 5
+                    || now - tracked.lastRemeshTick < 20) {
+                continue;
+            }
+            tracked.lastRemeshTick = now;
+            tracked.remeshAttempts++;
+            for (final Long l0 : lvl0Keys(tracked)) {
+                final int sx = sign21((int) (l0 & 0x1FFFFF));
+                final int sy = sign21((int) ((l0 >> 42) & 0x1FFFFF));
+                final int sz = sign21((int) ((l0 >> 21) & 0x1FFFFF));
+                try {
+                    final var section = engine.acquire(0, sx, sy, sz);
+                    try {
+                        vrs.forceSableWorldEvent(section);
+                    } finally {
+                        section.release();
+                    }
+                } catch (final Throwable ignored) {
+                }
+            }
+        }
         while ((key = PENDING_NODES.poll()) != null) {
             // Unconditional: insertTopLevelNode rebuilds a node that already exists.
             vrs.forceSableNode(key);
