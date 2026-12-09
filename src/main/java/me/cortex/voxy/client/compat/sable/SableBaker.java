@@ -1317,7 +1317,7 @@ final class SableBaker {
         for (final Tracked tracked : TRACKED.values()) {
             String node = "?";
             if (vrs != null && tracked.cachedBake != null && !tracked.cachedBake.cellsBySection().isEmpty()) {
-                final long first = tracked.cachedBake.cellsBySection().keySet().iterator().nextLong();
+                final long first = tracked.cachedBake.cellsBySection().keySet().stream().findFirst().orElse(0L);
                 final int nx = sign21((int) (first & 0x1FFFFF));
                 final int ny = sign21((int) ((first >> 42) & 0x1FFFFF));
                 final int nz = sign21((int) ((first >> 21) & 0x1FFFFF));
