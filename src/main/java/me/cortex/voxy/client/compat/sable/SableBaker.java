@@ -8,6 +8,7 @@ import dev.ryanhcode.sable.sublevel.ClientSubLevel;
 import dev.ryanhcode.sable.sublevel.SubLevel;
 import dev.ryanhcode.sable.sublevel.plot.LevelPlot;
 import dev.ryanhcode.sable.sublevel.plot.PlotChunkHolder;
+import dev.ryanhcode.sable.sublevel.render.SubLevelRenderData;
 import me.cortex.voxy.client.config.VoxyConfig;
 import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.common.compat.sable.SableGhostRegistry;
@@ -113,6 +114,9 @@ final class SableBaker {
         long hullUntil;
         long lastBakeTick;
         double[] bakeVelocity;
+        /** Sable still renders this structure itself right now. */
+        boolean sableDrawing = true;
+        int notDrawingScans;
         int minBX, minBY, minBZ, maxBX, maxBY, maxBZ;
 
         Tracked(final UUID id) {
@@ -161,9 +165,11 @@ final class SableBaker {
         final int interval = Math.max(1, VoxyConfig.CONFIG.sableBakeIntervalTicks);
         final List<? extends SubLevel> subLevels = container.getAllSubLevels();
         final Set<UUID> seen = new HashSet<>(subLevels.size());
+        final Map<UUID, ClientSubLevel> byId = new HashMap<>(subLevels.size());
         for (final SubLevel raw : subLevels) {
             if (raw instanceof ClientSubLevel client && client.getUniqueId() != null) {
                 seen.add(client.getUniqueId());
+                byId.put(client.getUniqueId(), client);
             }
         }
 
@@ -172,6 +178,13 @@ final class SableBaker {
         // exactly the "ten blocks of nothing" seen in game.
         for (final Tracked tracked : TRACKED.values()) {
             if (seen.contains(tracked.id)) {
+                final ClientSubLevel live = byId.get(tracked.id);
+                if (live != null) {
+                    try {
+                        updateHandover(minecraft, live, tracked);
+                    } catch (final Throwable ignored) {
+                    }
+                }
                 continue;
             }
             if (!tracked.present) {
@@ -306,6 +319,49 @@ final class SableBaker {
     }
 
     /** @return true when a bake happened (so the per-scan budget is consumed). */
+    /**
+     * Per-tick hand-over watchdog. In game, Sable stops drawing a structure well before the
+     * vanilla/LOD boundary, and at a different distance for every structure (its culling follows the
+     * plot chunks, not the vanilla view distance). The only reliable signal is Sable's own render
+     * data: when it reports no visible compiled sections, the bridge takes over - the hull fills the
+     * band where neither Sable nor Voxy draws, and Voxy draws the ghost past its own boundary.
+     */
+    private static void updateHandover(final Minecraft minecraft, final ClientSubLevel subLevel, final Tracked tracked) {
+        final Pose3dc pose;
+        try {
+            pose = subLevel.renderPose();
+        } catch (final Throwable t) {
+            return;
+        }
+        if (pose == null || minecraft.player == null) {
+            return;
+        }
+        final boolean drawing;
+        try {
+            final SubLevelRenderData renderData = subLevel.getRenderData();
+            drawing = renderData != null && renderData.getVisibleSectionCount() > 0;
+        } catch (final Throwable t) {
+            return;
+        }
+        if (drawing) {
+            tracked.notDrawingScans = 0;
+            tracked.sableDrawing = true;
+        } else if (++tracked.notDrawingScans >= 3) {
+            tracked.sableDrawing = false;
+        }
+        final double dx = pose.position().x() - minecraft.player.getX();
+        final double dy = pose.position().y() - minecraft.player.getY();
+        final double dz = pose.position().z() - minecraft.player.getZ();
+        final double distanceSq = dx * dx + dy * dy + dz * dz;
+        if (!tracked.sableDrawing && tracked.cachedBake != null && distanceSq > 48.0 * 48.0) {
+            flushCache(tracked);
+        } else if (tracked.sableDrawing && tracked.baked) {
+            SableGhostRegistry.of(engine).dropShip(tracked.id);
+            SableGhostRenderer.drop(tracked.id);
+            tracked.baked = false;
+        }
+    }
+
     private static boolean handleStructure(final Minecraft minecraft, final ClientSubLevel subLevel,
                                            final Pose3dc pose, final Tracked tracked, final UUID id,
                                            final int maxBakes, final int bakesThisScan) {
@@ -950,16 +1006,14 @@ final class SableBaker {
         if (!mode.equals("both")) {
             return false;
         }
-        final int hold = VoxyConfig.CONFIG.sableGhostHullHoldSeconds;
-        if (hold <= 0) {
-            return true;
-        }
         final Tracked tracked = TRACKED.get(id);
-        final Minecraft minecraft = Minecraft.getInstance();
-        if (tracked == null || minecraft.level == null) {
+        if (tracked == null) {
             return false;
         }
-        return minecraft.level.getGameTime() < tracked.hullUntil;
+        // Sable stopped drawing this structure (or dropped it entirely): the hull has to cover the
+        // band where neither Sable nor Voxy draws anything. Once Sable draws it again, the hull goes
+        // away so the two never overlap.
+        return !tracked.sableDrawing;
     }
 
     static List<GhostBox> ghostBoxes() {
