@@ -379,7 +379,12 @@ final class SableBaker {
         // Sable's own renderer draws sub-levels inside the client render distance, so that is also
         // the hand-over point: closer than this Sable draws the real thing, farther Voxy draws the
         // baked ghost.
-        return Math.max(2, minecraft.options.getEffectiveRenderDistance() + 1);
+        // Hand over well BEFORE Sable stops drawing: Sable culls a structure as soon as its plot
+        // chunks fall out of the client view, which happens at the render distance, while Voxy only
+        // picks the ghost up a little later. Flushing at renderDistance - 4 closes that gap: the
+        // ghost already exists when Sable disappears, instead of leaving a dead zone where neither
+        // renderer draws the ship.
+        return Math.max(2, minecraft.options.getEffectiveRenderDistance() - 4);
     }
 
     private static double horizontalDistanceSq(final Minecraft minecraft, final Pose3dc pose) {
