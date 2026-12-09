@@ -1219,11 +1219,13 @@ final class SableBaker {
         }
         if (PENDING_NODES.isEmpty() && NEXT_FRAME_ADDS.isEmpty()) {
             return;
-        }
         Long key;
-        // Re-add what was dropped last frame first: adding and removing in the same frame cancels
-        // out inside AsyncNodeManager, so the two halves of a rebuild must straddle a frame.
-        while ((key = NEXT_FRAME_ADDS.poll()) != null) {
+        // AsyncNodeManager.insertTopLevelNode rebuilds a node that already exists, so a single
+        // ensure call is enough; no remove/add pair and no frame straddling needed.
+        while ((key = PENDING_NODES.poll()) != null) {
+            vrs.ensureSableNode(key);
+        }
+        NEXT_FRAME_ADDS.clear();
             vrs.ensureSableNode(key);
         }
         while ((key = PENDING_NODES.poll()) != null) {

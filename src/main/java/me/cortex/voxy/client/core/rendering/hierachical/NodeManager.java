@@ -32,6 +32,8 @@ import static me.cortex.voxy.common.world.WorldEngine.UPDATE_TYPE_BLOCK_BIT;
 public class NodeManager {
     /** Child-existence changes that arrived for a position the node tree does not know. */
     public static final java.util.concurrent.atomic.AtomicLong MISSED_CHILD_CHANGES = new java.util.concurrent.atomic.AtomicLong();
+    /** Top-level nodes that were re-inserted (rebuilt) because they already existed. */
+    public static final java.util.concurrent.atomic.AtomicLong TOP_LEVEL_REFRESHES = new java.util.concurrent.atomic.AtomicLong();
     private static final boolean VERIFY_NODE_MANAGER_OPERATIONS = true;//VoxyCommon.isVerificationFlagOn("nodeManager");
     //Assumptions:
     // all nodes have children (i.e. all nodes have at least one child existence bit set at all times)
@@ -150,12 +152,15 @@ public class NodeManager {
             throw new IllegalStateException("BAD POS !! YOU DID SOMETHING VERY BAD");
         }
         if (this.activeSectionMap.containsKey(pos)) {
-            Logger.error("Tried inserting top level pos " + WorldEngine.pprintPos(pos) + " but it was in active map, discarding!");
-            return;
+            // Rebuild instead of ignoring: a node built before the data existed keeps its
+            // cached children forever otherwise (a Sable ghost written into it never shows).
+            if (TOP_LEVEL_REFRESHES.getAndIncrement() < 5) {
+                Logger.info("Refreshing top level node " + WorldEngine.pprintPos(pos));
+            }
+            this.removeTopLevelNode(pos);
         }
-
-        var request = new SingleNodeRequest(pos);
-        int id = this.singleRequests.put(request);
+        final var request = new SingleNodeRequest(pos);
+        final int id = this.singleRequests.put(request);
         this.watcher.watch(pos, WorldEngine.DEFAULT_UPDATE_FLAGS);
         this.activeSectionMap.put(pos, id|NODE_TYPE_REQUEST|REQUEST_TYPE_SINGLE);
         this.topLevelNodes.add(pos);
