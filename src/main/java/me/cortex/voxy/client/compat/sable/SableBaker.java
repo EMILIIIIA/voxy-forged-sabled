@@ -1240,7 +1240,8 @@ final class SableBaker {
         // AsyncNodeManager.insertTopLevelNode rebuilds a node that already exists, so one ensure
         // call per node is enough; no remove/add pair and no frame straddling needed.
         while ((key = PENDING_NODES.poll()) != null) {
-            vrs.ensureSableNode(key);
+            // Unconditional: insertTopLevelNode rebuilds a node that already exists.
+            vrs.forceSableNode(key);
         }
         NEXT_FRAME_ADDS.clear();
     }
