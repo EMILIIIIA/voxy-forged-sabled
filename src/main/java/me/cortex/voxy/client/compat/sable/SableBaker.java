@@ -1077,7 +1077,10 @@ final class SableBaker {
         // The hull only exists for the band between "Sable stopped drawing" and "Voxy starts
         // drawing" (the vanilla render distance). Outside the band one of the two owns the ship:
         // inside, Sable draws the real thing; beyond, Voxy draws the LOD ghost.
-        final double lodStart = Math.max(32.0, minecraft.options.getEffectiveRenderDistance() * 16.0 - 8.0);
+        final int configuredMax = VoxyConfig.CONFIG.sableGhostHullMaxBlocks;
+        final double lodStart = configuredMax > 0
+                ? configuredMax
+                : Math.max(32.0, minecraft.options.getEffectiveRenderDistance() * 16.0 + 16.0);
         if (distance >= lodStart) {
             return false;
         }
