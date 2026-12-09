@@ -5,64 +5,73 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 
 import java.lang.reflect.Method;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Lets Voxy's LOD store see what a block entity actually looks like.
  *
- * <p>Voxy bakes block <em>states</em>; a block whose appearance lives in its block entity is baked as
- * the generic block (or not at all). The clearest case is Create's copycat family: the block is a
- * "copycat" and the material it pretends to be is only in the block entity, so distant copies of a
- * ship lose every camouflaged panel.</p>
+ * <p>Voxy bakes block <em>states</em>; a block whose appearance lives in its block entity is baked as the
+ * generic block (or not at all). That is the whole copycat family: Create's copycats and Copycats+
+ * (which is what "camouflage walls" usually come from) both keep the material they pretend to be in the
+ * block entity, so distant copies of a ship lose every camouflaged panel.</p>
  *
- * <p>Everything here is reflective and self-disabling, the same pattern as
- * {@code me.cortex.voxy.common.compat.LittleTilesLodCompat}: Voxy gains no compile dependency on
- * Create, and the hook is inert when the mod is absent.</p>
+ * <p>Supported contracts, all reflective so Voxy gains no compile dependency:</p>
+ * <ul>
+ *   <li>{@code com.copycatsplus.copycats.foundation.copycat.ICopycatBlockEntity} (Copycats+)</li>
+ *   <li>{@code com.simibubi.create.content.decoration.copycat.CopycatBlockEntity} (Create)</li>
+ *   <li>any block entity exposing {@code hasCustomMaterial()} / {@code getMaterial()} returning a
+ *       {@link BlockState} - which covers both of the above and likely other ports</li>
+ * </ul>
  */
 public final class SableBlockEntityLodCompat {
-    /** {@code CopycatBlockEntity#getMaterial()} and {@code #hasCustomMaterial()}. */
-    private static final Class<?> COPYCAT_BE;
-    private static final Method GET_MATERIAL;
-    private static final Method HAS_CUSTOM_MATERIAL;
-    public static final boolean PRESENT;
+    private record MaterialAccess(Method getMaterial, Method hasCustomMaterial) {}
 
-    static {
-        Class<?> copycat = null;
-        Method material = null;
-        Method custom = null;
-        try {
-            copycat = Class.forName("com.simibubi.create.content.decoration.copycat.CopycatBlockEntity");
-            material = copycat.getMethod("getMaterial");
-            custom = copycat.getMethod("hasCustomMaterial");
-        } catch (final Throwable t) {
-            copycat = null;
-            material = null;
-            custom = null;
-        }
-        COPYCAT_BE = copycat;
-        GET_MATERIAL = material;
-        HAS_CUSTOM_MATERIAL = custom;
-        PRESENT = copycat != null;
-        if (PRESENT) {
-            Logger.info("[Voxy] Create copycat blocks will keep their camouflage in the LOD store");
-        }
-    }
+    /** Method handles per block-entity class; null entries mean "not a copycat". */
+    private static final Map<Class<?>, MaterialAccess> CACHE = new ConcurrentHashMap<>();
+    private static volatile boolean logged;
 
     private SableBlockEntityLodCompat() {}
 
+    private static MaterialAccess resolve(final Class<?> type) {
+        try {
+            final Method material = type.getMethod("getMaterial");
+            Method custom = null;
+            try {
+                custom = type.getMethod("hasCustomMaterial");
+            } catch (final NoSuchMethodException ignored) {
+            }
+            if (material.getReturnType() == BlockState.class) {
+                return new MaterialAccess(material, custom);
+            }
+        } catch (final Throwable ignored) {
+        }
+        return null;
+    }
+
     /**
      * @return the block state a block entity should be baked as, or {@code null} when its appearance is
-     *         already fully described by the block state (or the mod is absent).
+     *         already fully described by the block state (or no supported copycat API is present).
      */
     public static BlockState overrideFor(final BlockEntity blockEntity) {
-        if (!PRESENT || blockEntity == null || !COPYCAT_BE.isInstance(blockEntity)) {
+        if (blockEntity == null) {
+            return null;
+        }
+        final MaterialAccess access = CACHE.computeIfAbsent(blockEntity.getClass(), SableBlockEntityLodCompat::resolve);
+        if (access == null) {
             return null;
         }
         try {
-            if (!(boolean) HAS_CUSTOM_MATERIAL.invoke(blockEntity)) {
+            if (access.hasCustomMaterial() != null && !(boolean) access.hasCustomMaterial().invoke(blockEntity)) {
                 return null;
             }
-            final Object material = GET_MATERIAL.invoke(blockEntity);
+            final Object material = access.getMaterial().invoke(blockEntity);
             if (material instanceof BlockState state && !state.isAir()) {
+                if (!logged) {
+                    logged = true;
+                    Logger.info("[Voxy] Copycat block entities will keep their camouflage in the LOD store ("
+                            + blockEntity.getClass().getSimpleName() + ")");
+                }
                 return state;
             }
         } catch (final Throwable ignored) {
