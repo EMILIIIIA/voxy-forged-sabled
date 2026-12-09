@@ -1171,6 +1171,9 @@ final class SableBaker {
     }
 
     private static void requestNodes(final Tracked tracked) {
+        for (final Long l0 : lvl0Keys(tracked)) {
+            SableGhostRegistry.markInteresting(l0);
+        }
         final Minecraft minecraft = Minecraft.getInstance();
         final long now = minecraft.level == null ? 0 : minecraft.level.getGameTime();
         if (now - tracked.lastNodeRequestTick < 100) {

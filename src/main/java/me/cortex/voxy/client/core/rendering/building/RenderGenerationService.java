@@ -164,6 +164,18 @@ public class RenderGenerationService {
 
         try {
             mesh = factory.generateMesh(section);
+            if (me.cortex.voxy.common.compat.sable.SableGhostRegistry.INTERESTING.contains(task.position)) {
+                int nonAir = 0;
+                final long[] data = section.copyData();
+                for (int i = 0; i < data.length; i++) {
+                    if (!me.cortex.voxy.common.world.other.Mapper.isAir(data[i])) {
+                        nonAir++;
+                    }
+                }
+                me.cortex.voxy.common.Logger.info("[Voxy] Sable ghost mesh: "
+                        + me.cortex.voxy.common.world.WorldEngine.pprintPos(task.position)
+                        + " nonAir=" + nonAir + " emptyMesh=" + mesh.isEmpty());
+            }
         } catch (IdNotYetComputedException e) {
             {
                 long stamp = this.taskMapLock.writeLock();
