@@ -1828,6 +1828,9 @@ final class SableBaker {
                 tracked.present = false;
                 restored++;
                 tracked.sableDrawing = false;
+                // Restored ghosts need the same publishing as freshly captured ones, otherwise
+                // nothing asks the renderer for their nodes.
+                requestNodes(tracked);
             }
             if (restored > 0) {
                 Logger.info("[Voxy] Sable LOD: restored " + restored + " ghost structure(s) from " + file.getFileName());
