@@ -516,6 +516,11 @@ public class VoxyRenderSystem {
         this.nodeManager.ensureTopLevel(pos);
     }
 
+    /** Tells the node tree about a child that appeared without being watched. Render thread only. */
+    public void forceSableChildChange(final me.cortex.voxy.common.world.WorldSection section) {
+        this.nodeManager.forceChildChange(section);
+    }
+
     /** Router watch state for a section: 0 means Voxy ignores block updates for it. */
     public int sableWatchState(final long pos) {
         return this.nodeManager.watchState(pos);

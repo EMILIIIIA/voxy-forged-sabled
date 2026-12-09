@@ -662,6 +662,15 @@ public class AsyncNodeManager {
     // node that already exists (insertTopLevelNode logs an error for those).
     private final it.unimi.dsi.fastutil.longs.LongOpenHashSet knownTopLevels = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
 
+    /**
+     * Feeds a child-existence change straight into the node tree, bypassing the router's watch check.
+     * Needed for sections that were empty when the node was built: the router drops their events
+     * because they were never watched, so the node has to be told about them explicitly.
+     */
+    public void forceChildChange(final WorldSection section) {
+        this.submitChildChange(section);
+    }
+
     /** Which update types the router is currently watching for this section (0 = not watched). */
     public int watchState(final long pos) {
         return this.router.get(pos);

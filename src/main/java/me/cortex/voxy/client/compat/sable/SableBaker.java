@@ -120,6 +120,7 @@ final class SableBaker {
         long hullUntil;
         long lastBakeTick;
         long lastNodeRequestTick;
+        long lastForcedChildTick;
         double[] bakeVelocity;
         /** Sable still renders this structure itself right now. */
         boolean sableDrawing = true;
@@ -1172,6 +1173,32 @@ final class SableBaker {
                 }
             }
             WATCH_SUMMARY.put(tracked.id, watched + "/" + total + " sections watched");
+        }
+        // Sections whose events the router drops (never watched because they were empty when the
+        // node was built) still have to reach the node tree: push the change in directly for every
+        // ghost, once per second.
+        final long now = Minecraft.getInstance().level == null ? 0 : Minecraft.getInstance().level.getGameTime();
+        for (final Tracked tracked : TRACKED.values()) {
+            if (tracked.cachedBake == null || !tracked.baked || now - tracked.lastForcedChildTick < 20) {
+                continue;
+            }
+            tracked.lastForcedChildTick = now;
+            for (final Long sectionKey : tracked.cachedBake.cellsBySection().keySet()) {
+                for (int lvl = 1; lvl <= me.cortex.voxy.common.world.WorldEngine.MAX_LOD_LAYER; lvl++) {
+                    final int sx = sign21((int) (sectionKey & 0x1FFFFF));
+                    final int sy = sign21((int) ((sectionKey >> 42) & 0x1FFFFF));
+                    final int sz = sign21((int) ((sectionKey >> 21) & 0x1FFFFF));
+                    try {
+                        final var section = engine.acquire(lvl, sx >> lvl, sy >> lvl, sz >> lvl);
+                        try {
+                            vrs.forceSableChildChange(section);
+                        } finally {
+                            section.release();
+                        }
+                    } catch (final Throwable ignored) {
+                    }
+                }
+            }
         }
         if (PENDING_NODES.isEmpty() && NEXT_FRAME_ADDS.isEmpty()) {
             return;
