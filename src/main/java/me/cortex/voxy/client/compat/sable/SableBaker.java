@@ -111,6 +111,8 @@ final class SableBaker {
         long lastSeenTick;
         int flushes;
         long hullUntil;
+        long lastBakeTick;
+        double[] bakeVelocity;
         int minBX, minBY, minBZ, maxBX, maxBY, maxBZ;
 
         Tracked(final UUID id) {
@@ -157,13 +159,35 @@ final class SableBaker {
 
         final long gameTime = minecraft.level.getGameTime();
         final int interval = Math.max(1, VoxyConfig.CONFIG.sableBakeIntervalTicks);
+        final List<? extends SubLevel> subLevels = container.getAllSubLevels();
+        final Set<UUID> seen = new HashSet<>(subLevels.size());
+        for (final SubLevel raw : subLevels) {
+            if (raw instanceof ClientSubLevel client && client.getUniqueId() != null) {
+                seen.add(client.getUniqueId());
+            }
+        }
+
+        // Hand over the moment Sable stops sending a structure, checked on EVERY tick. Waiting for
+        // the next bake scan made the ghost appear up to one interval late, which at flight speed is
+        // exactly the "ten blocks of nothing" seen in game.
+        for (final Tracked tracked : TRACKED.values()) {
+            if (seen.contains(tracked.id)) {
+                continue;
+            }
+            if (!tracked.present) {
+                continue;
+            }
+            flushCache(tracked);
+            SableGhostRegistry.of(engine).markRemoved(tracked.id);
+            tracked.present = false;
+            Logger.info("[Voxy] Sable structure " + tracked.id + " left the client"
+                    + (tracked.cachedBake == null ? " (nothing was baked yet - no ghost)" : " - its LOD stays as a ghost"));
+        }
+
         if (gameTime - lastScanTick < interval) {
             return;
         }
         lastScanTick = gameTime;
-
-        final List<? extends SubLevel> subLevels = container.getAllSubLevels();
-        final Set<UUID> seen = new HashSet<>(subLevels.size());
         int bakesThisScan = 0;
         final int maxBakes = Math.max(1, VoxyConfig.CONFIG.sableMaxBakesPerScan);
 
@@ -202,24 +226,6 @@ final class SableBaker {
                     tracked.errorLogged = true;
                     Logger.error("[Voxy] Sable LOD: structure " + id + " could not be baked, skipping it", t);
                 }
-            }
-        }
-
-        // Structures Sable no longer tracks keep their ghost, exactly as requested: mark them stale
-        // (and stop refreshing) instead of deleting them.
-        for (final Tracked tracked : TRACKED.values()) {
-            if (seen.contains(tracked.id) || !tracked.present) {
-                continue;
-            }
-            tracked.missingScans++;
-            if (tracked.missingScans >= 1) {
-                // Sable deleted the client-side sub-level. This is the moment the ghost has to go
-                // live: write the last bake we managed to capture while it was still here.
-                flushCache(tracked);
-                SableGhostRegistry.of(engine).markRemoved(tracked.id);
-                tracked.present = false;
-                Logger.info("[Voxy] Sable structure " + tracked.id + " left the client"
-                        + (tracked.cachedBake == null ? " (nothing was baked yet - no ghost)" : " - its LOD stays as a ghost"));
             }
         }
 
@@ -352,22 +358,88 @@ final class SableBaker {
         if (!tracked.cacheIsFresh()) {
             return;
         }
-        SableGhostRegistry.of(engine).setShipBlocks(tracked.id, tracked.cachedBake, tracked.cachedPose, tracked.present);
-        SableGhostRenderer.build(tracked.id, tracked.cachedBake.cellsBySection(), engine.getMapper());
+        SableGhostRegistry.ShipBake bake = tracked.cachedBake;
+        double[] pose = tracked.cachedPose;
+        // The capture can be up to one bake interval old, which at flight speed is exactly the
+        // "ten blocks of nothing" seen in game: Sable stops drawing, the ghost appears where the ship
+        // was a moment ago. Extrapolate the capture along its last velocity so the ghost lands where
+        // Sable last showed it.
+        final double[] shift = predictedShift(tracked);
+        if (shift != null) {
+            bake = shiftBake(bake, shift);
+            pose = new double[]{pose[0] + shift[0], pose[1] + shift[1], pose[2] + shift[2],
+                    pose[3], pose[4], pose[5], pose[6]};
+        }
+        SableGhostRegistry.of(engine).setShipBlocks(tracked.id, bake, pose, tracked.present);
+        SableGhostRenderer.build(tracked.id, bake.cellsBySection(), engine.getMapper());
         tracked.hullUntil = Minecraft.getInstance().level == null ? 0
                 : Minecraft.getInstance().level.getGameTime() + VoxyConfig.CONFIG.sableGhostHullHoldSeconds * 20L;
         tracked.flushedVersion = tracked.cacheVersion;
         tracked.baked = true;
-        tracked.pose = tracked.cachedPose;
+        tracked.pose = pose;
         tracked.flushes++;
         if (tracked.flushes == 1 || tracked.flushes % 60 == 0) {
             Logger.info("[Voxy] Sable LOD: ghost " + tracked.id + " written ("
-                    + tracked.cachedBake.cellCount() + " cells, "
-                    + tracked.cachedBake.cellsBySection().size() + " sections) at "
-                    + (tracked.cachedPose == null ? "?" : String.format(java.util.Locale.ROOT,
-                    "%.1f/%.1f/%.1f", tracked.cachedPose[0], tracked.cachedPose[1], tracked.cachedPose[2]))
+                    + bake.cellCount() + " cells, "
+                    + bake.cellsBySection().size() + " sections) at "
+                    + String.format(java.util.Locale.ROOT, "%.1f/%.1f/%.1f", pose[0], pose[1], pose[2])
+                    + (shift == null ? "" : String.format(java.util.Locale.ROOT, " (extrapolated %.1f/%.1f/%.1f)",
+                    shift[0], shift[1], shift[2]))
                     + (tracked.present ? " [tracked]" : " [gone]"));
         }
+    }
+
+    /** Where the structure has moved since the last bake, or null when it is not moving. */
+    private static double[] predictedShift(final Tracked tracked) {
+        final Minecraft minecraft = Minecraft.getInstance();
+        if (tracked.bakeVelocity == null || tracked.lastBakeTick <= 0 || minecraft.level == null) {
+            return null;
+        }
+        final long dt = minecraft.level.getGameTime() - tracked.lastBakeTick;
+        if (dt <= 0 || dt > 40) {
+            return null;
+        }
+        final double seconds = dt / 20.0;
+        final double dx = Math.clamp(tracked.bakeVelocity[0] * seconds, -64.0, 64.0);
+        final double dy = Math.clamp(tracked.bakeVelocity[1] * seconds, -32.0, 32.0);
+        final double dz = Math.clamp(tracked.bakeVelocity[2] * seconds, -64.0, 64.0);
+        if (Math.abs(dx) < 0.6 && Math.abs(dy) < 0.6 && Math.abs(dz) < 0.6) {
+            return null;
+        }
+        return new double[]{dx, dy, dz};
+    }
+
+    /** Moves a captured bake by whole blocks (used for the extrapolated hand-over). */
+    private static SableGhostRegistry.ShipBake shiftBake(final SableGhostRegistry.ShipBake bake, final double[] shift) {
+        final int dx = (int) Math.round(shift[0]);
+        final int dy = (int) Math.round(shift[1]);
+        final int dz = (int) Math.round(shift[2]);
+        if (dx == 0 && dy == 0 && dz == 0) {
+            return bake;
+        }
+        final Map<Long, it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap> newSections = new HashMap<>();
+        for (final Map.Entry<Long, it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap> section : bake.cellsBySection().entrySet()) {
+            final long key = section.getKey();
+            final int sx = sign21((int) (key & 0x1FFFFF));
+            final int sy = sign21((int) ((key >> 42) & 0x1FFFFF));
+            final int sz = sign21((int) ((key >> 21) & 0x1FFFFF));
+            for (final it.unimi.dsi.fastutil.longs.Long2LongMap.Entry cell : section.getValue().long2LongEntrySet()) {
+                final int idx = (int) cell.getLongKey();
+                final int wx = sx * 16 + (idx & 15) + dx;
+                final int wz = sz * 16 + ((idx >> 4) & 15) + dz;
+                final int wy = sy * 16 + ((idx >> 8) & 15) + dy;
+                final long newKey = ((long) ((wy >> 4) & 0x1FFFFF) << 42)
+                        | ((long) ((wz >> 4) & 0x1FFFFF) << 21) | ((wx >> 4) & 0x1FFFFF);
+                final int newIdx = ((wy & 15) << 8) | ((wz & 15) << 4) | (wx & 15);
+                newSections.computeIfAbsent(newKey, k -> new it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap())
+                        .put(newIdx, cell.getLongValue());
+            }
+        }
+        return new SableGhostRegistry.ShipBake(newSections, bake.cellCount());
+    }
+
+    private static int sign21(final int v) {
+        return (v & 0x100000) != 0 ? v - 0x200000 : v;
     }
 
     private static boolean samePose(final double[] previous, final Pose3dc pose) {
@@ -544,6 +616,17 @@ final class SableBaker {
         tracked.maxBX = cursor.maxX;
         tracked.maxBY = cursor.maxY;
         tracked.maxBZ = cursor.maxZ;
+        if (tracked.cachedPose != null && tracked.lastBakeTick > 0) {
+            final long dt = Minecraft.getInstance().level == null ? 0
+                    : Minecraft.getInstance().level.getGameTime() - tracked.lastBakeTick;
+            if (dt > 0 && dt < 40) {
+                tracked.bakeVelocity = new double[]{
+                        (tracked.cachedPose[0] - pose.position().x()) / dt * 20.0,
+                        (tracked.cachedPose[1] - pose.position().y()) / dt * 20.0,
+                        (tracked.cachedPose[2] - pose.position().z()) / dt * 20.0};
+            }
+        }
+        tracked.lastBakeTick = Minecraft.getInstance().level == null ? 0 : Minecraft.getInstance().level.getGameTime();
         tracked.cacheVersion++;
         tracked.bakes++;
         if (tracked.bakes == 1 || tracked.bakes % 50 == 0) {
