@@ -192,6 +192,7 @@ final class SableBaker {
             }
             flushCache(tracked);
             SableGhostRegistry.of(engine).markRemoved(tracked.id);
+            tracked.sableDrawing = false;
             tracked.present = false;
             Logger.info("[Voxy] Sable structure " + tracked.id + " left the client"
                     + (tracked.cachedBake == null ? " (nothing was baked yet - no ghost)" : " - its LOD stays as a ghost"));
@@ -1422,6 +1423,7 @@ final class SableBaker {
                 tracked.baked = true;
                 tracked.present = false;
                 restored++;
+                tracked.sableDrawing = false;
             }
             if (restored > 0) {
                 Logger.info("[Voxy] Sable LOD: restored " + restored + " ghost structure(s) from " + file.getFileName());
