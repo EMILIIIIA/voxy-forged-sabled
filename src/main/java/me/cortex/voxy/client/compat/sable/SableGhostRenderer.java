@@ -98,7 +98,7 @@ public final class SableGhostRenderer {
     /** Draws every ghost hull. Camera-relative, straight into the translucent batch. */
     public static void render(final PoseStack poseStack, final MultiBufferSource buffers,
                        final double cameraX, final double cameraY, final double cameraZ) {
-        if (MESHES.isEmpty() || !VoxyConfig.CONFIG.sableGhostHullFallback) {
+        if (MESHES.isEmpty() || !VoxyConfig.CONFIG.sableGhostHull) {
             return;
         }        final VertexConsumer consumer = buffers.getBuffer(RenderType.debugQuads());
         poseStack.pushPose();

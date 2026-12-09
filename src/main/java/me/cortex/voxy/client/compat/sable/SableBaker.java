@@ -997,7 +997,7 @@ final class SableBaker {
 
     /** Whether the bridge's own hull should be drawn for this ghost right now. */
     static boolean hullVisible(final UUID id) {
-        if (!VoxyConfig.CONFIG.sableGhostHullFallback) {
+        if (!VoxyConfig.CONFIG.sableGhostHull) {
             return false;
         }
         final Tracked tracked = TRACKED.get(id);

@@ -158,7 +158,7 @@ public class VoxyConfig {
     // culls earlier than the vanilla/LOD boundary, and per structure), the bridge can draw its own
     // flat-coloured hull to fill that band. Off by default - the ghost is then shown by Voxy only,
     // which means the few-block band between "Sable stopped drawing" and "Voxy starts" stays empty.
-    public boolean sableGhostHullFallback = false;
+    public boolean sableGhostHull = true;
     private static VoxyConfig loadOrCreate() {
         if (VoxyCommon.isAvailable()) {
             var path = getConfigPath();

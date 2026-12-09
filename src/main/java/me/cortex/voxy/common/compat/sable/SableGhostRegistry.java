@@ -47,6 +47,16 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class SableGhostRegistry {
     private static final Map<WorldEngine, SableGhostRegistry> REGISTRIES = new ConcurrentHashMap<>();
 
+    /**
+     * Packed light byte for ghost voxels: sky light 15, block light 0.
+     *
+     * <p>The nibbles are low = sky, high = block (see {@code VoxelIngestService.getLightingSupplier}
+     * and {@code Mipper}), and the LOD shader samples the lightmap as {@code (block, sky)}. Writing
+     * 0xF0 by mistake means "block light 15, sky light 0", which samples the lightmap at full block
+     * light and zero sky light - that is why the baked ships looked dark in daylight.</p>
+     */
+    public static final byte GHOST_LIGHT = 0x0F;
+
     /** Level-0 section volume, see {@link VoxelizedSection}. */
     private static final int LEVEL0_VOLUME = 16 * 16 * 16;
     /** Size of a full {@link VoxelizedSection} (level 0 + its four mip levels). */
@@ -516,7 +526,7 @@ public final class SableGhostRegistry {
             final long sectionKey = key(x >> 4, y >> 4, z >> 4);
             final Long2LongOpenHashMap cells = this.bySection.computeIfAbsent(sectionKey, k -> new Long2LongOpenHashMap());
             final int idx = ((y & 15) << 8) | ((z & 15) << 4) | (x & 15);
-            cells.put(idx, Mapper.composeMappingId((byte) 0xF0, blockId, biomeId));
+            cells.put(idx, Mapper.composeMappingId((byte) GHOST_LIGHT, blockId, biomeId));
             this.count++;
         }
 
@@ -531,7 +541,7 @@ public final class SableGhostRegistry {
 
     /** Level-0 voxel id for a block: full sky light, no block light. */
     public static long voxelId(final Mapper mapper, final int blockId, final int biomeId) {
-        return Mapper.composeMappingId((byte) 0xF0, blockId, biomeId);
+        return Mapper.composeMappingId((byte) GHOST_LIGHT, blockId, biomeId);
     }
 
     private static boolean sameCells(final Long2LongOpenHashMap a, final Long2LongOpenHashMap b) {
