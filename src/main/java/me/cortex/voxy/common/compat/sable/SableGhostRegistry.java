@@ -318,6 +318,22 @@ public final class SableGhostRegistry {
             if (elapsed > this.maxWriteNanos) this.maxWriteNanos = elapsed;
             this.writeCount++;
             this.rebuilds++;
+            // Nudge the renderer: a section written into a top-level node that was built before it
+            // existed is not picked up until the node re-reads its children. Emitting a
+            // child-existence change for every ancestor makes NodeManager add the new child (and
+            // request its geometry) immediately, instead of waiting for the node to be rebuilt by
+            // player movement.
+            for (int lvl = 1; lvl <= WorldEngine.MAX_LOD_LAYER; lvl++) {
+                final WorldSection parent = this.engine.acquire(lvl, ghost.sx >> (lvl + 1),
+                        ghost.sy >> (lvl + 1), ghost.sz >> (lvl + 1));
+                try {
+                    this.engine.markDirty(parent, WorldEngine.UPDATE_TYPE_CHILD_EXISTENCE_BIT, 0);
+                } catch (final IllegalStateException ignored) {
+                    // world went away mid-write
+                } finally {
+                    parent.release();
+                }
+            }
             // Read the section back: if another structure (or a concurrent terrain ingest) clobbered
             // these cells, the ghost is in the store but not on screen - exactly the symptom to catch.
             final long present = this.countCellsInSection(ghost, wanted);
