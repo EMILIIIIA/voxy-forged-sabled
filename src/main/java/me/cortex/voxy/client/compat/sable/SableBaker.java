@@ -71,8 +71,6 @@ final class SableBaker {
 
     private static WorldEngine engine;
     private static int biomeId = -1;
-    private static long blockEntitiesSeen;
-    private static long blockEntitiesResolved;
     private static long lastScanTick = -1_000_000L;
     private static int cursor;
     private static boolean warnedNoPlot;
@@ -815,81 +813,8 @@ final class SableBaker {
         }
     }
 
-    /** Block-entity appearances (Create copycats) keyed by block position, or null when unused. */
-    private static it.unimi.dsi.fastutil.longs.Long2ObjectMap<BlockState> collectBlockEntityOverrides(final LevelChunk chunk) {
-        it.unimi.dsi.fastutil.longs.Long2ObjectMap<BlockState> map = null;
-        try {
-            for (final Map.Entry<net.minecraft.core.BlockPos, net.minecraft.world.level.block.entity.BlockEntity> entry
-                    : chunk.getBlockEntities().entrySet()) {
-                blockEntitiesSeen++;
-                final BlockState override = SableBlockEntityLodCompat.overrideFor(entry.getValue());
-                if (override == null) {
-                    continue;
-                }
-                if (map == null) {
-                    map = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
-                }
-                map.put(entry.getKey().asLong(), override);
-                blockEntitiesResolved++;
-            }
-        } catch (final Throwable ignored) {
-        }
-        return map;
-    }
-
     /** @return {@code false} when the structure is larger than the configured block budget. */
-    /** Flat stand-in discs for block entities that are drawn by a renderer (Sable propellers). */
-    private static void addEntityProxies(final LevelChunk chunk, final BakeCursor cursor) {
-        final BlockState proxy = SableEntityProxy.proxyState();
-        if (proxy == null) {
-            return;
-        }
-        final int proxyId = cursor.mapper.getIdForBlockState(proxy);
-        final int radius = Math.max(0, Math.min(4, VoxyConfig.CONFIG.sableGhostProxyRadius));
-        try {
-            for (final Map.Entry<net.minecraft.core.BlockPos, net.minecraft.world.level.block.entity.BlockEntity> entry
-                    : chunk.getBlockEntities().entrySet()) {
-                if (!SableEntityProxy.isPropeller(entry.getValue())) {
-                    continue;
-                }
-                final net.minecraft.core.Direction.Axis axis = SableEntityProxy.discAxis(entry.getValue());
-                final net.minecraft.core.BlockPos pos = entry.getKey();
-                for (int i = -radius; i <= radius; i++) {
-                    for (int j = -radius; j <= radius; j++) {
-                        if (i * i + j * j > radius * radius) {
-                            continue;
-                        }
-                        int x = pos.getX();
-                        int y = pos.getY();
-                        int z = pos.getZ();
-                        switch (axis == null ? net.minecraft.core.Direction.Axis.Y : axis) {
-                            case X -> {
-                                y += i;
-                                z += j;
-                            }
-                            case Y -> {
-                                x += i;
-                                z += j;
-                            }
-                            case Z -> {
-                                x += i;
-                                y += j;
-                            }
-                        }
-                        if (++cursor.blocks > cursor.maxBlocks) {
-                            cursor.overflow = true;
-                            return;
-                        }
-                        emitBlock(cursor, x, y, z, proxyId);
-                    }
-                }
-            }
-        } catch (final Throwable ignored) {
-        }
-    }
-
     private static boolean bakeChunk(final LevelChunk chunk, final BakeCursor cursor) {
-        final it.unimi.dsi.fastutil.longs.Long2ObjectMap<BlockState> overrides = collectBlockEntityOverrides(chunk);
         final LevelChunkSection[] sections = chunk.getSections();
         final int minSection = chunk.getLevel().getMinSection();
         final int chunkBlockX = chunk.getPos().x << 4;
@@ -913,19 +838,11 @@ final class SableBaker {
                             cursor.overflow = true;
                             return false;
                         }
-                        final int bx = chunkBlockX + x;
-                        final int by = sectionY + y;
-                        final int bz = chunkBlockZ + z;
-                        final BlockState override = overrides == null ? null
-                                : overrides.get(net.minecraft.core.BlockPos.asLong(bx, by, bz));
-                        emitBlock(cursor, bx, by, bz,
-                                cursor.mapper.getIdForBlockState(override != null ? override : state));
+                        emitBlock(cursor, chunkBlockX + x, sectionY + y, chunkBlockZ + z,
+                                cursor.mapper.getIdForBlockState(state));
                     }
                 }
             }
-        }
-        if (VoxyConfig.CONFIG.sableGhostEntityProxy) {
-            addEntityProxies(chunk, cursor);
         }
         return true;
     }
@@ -1188,7 +1105,6 @@ final class SableBaker {
     /** Write-path probe: how many of each structure's cells are really in Voxy's store right now. */
     static void appendProbe(final List<String> out) {
         if (engine == null) {
-        out.add("blockEntities: seen=" + blockEntitiesSeen + " resolved=" + blockEntitiesResolved);
             out.add("probe: no Voxy engine for this level");
             return;
         }

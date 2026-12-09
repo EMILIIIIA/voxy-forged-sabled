@@ -159,11 +159,6 @@ public class VoxyConfig {
     // flat-coloured hull to fill that band. Off by default - the ghost is then shown by Voxy only,
     // which means the few-block band between "Sable stopped drawing" and "Voxy starts" stays empty.
     public boolean sableGhostHull = true;
-    // Stand-in discs for renderer-drawn block entities (Sable propellers): their blades are a model,
-    // not blocks, so a voxel LOD store can only approximate them with a flat disc of a solid block.
-    public boolean sableGhostEntityProxy = false;
-    public String sableGhostProxyBlock = "minecraft:iron_block";
-    public int sableGhostProxyRadius = 1;
     private static VoxyConfig loadOrCreate() {
         if (VoxyCommon.isAvailable()) {
             var path = getConfigPath();
@@ -243,10 +238,6 @@ public class VoxyConfig {
         this.sableGhostPruneBlocks = Math.clamp(this.sableGhostPruneBlocks, 0, 4096);
         this.sableGhostPruneTicks = Math.clamp(this.sableGhostPruneTicks, 0, 20 * 600);
         this.sableGhostDebugBoxes = false;
-        this.sableGhostProxyRadius = Math.clamp(this.sableGhostProxyRadius, 0, 4);
-        if (this.sableGhostProxyBlock == null || this.sableGhostProxyBlock.isBlank()) {
-            this.sableGhostProxyBlock = "minecraft:iron_block";
-        }
     }
 
     public int getLodRenderDistanceBlocks() {
