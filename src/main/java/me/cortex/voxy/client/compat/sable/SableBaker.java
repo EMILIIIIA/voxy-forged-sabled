@@ -1148,6 +1148,25 @@ final class SableBaker {
         return count;
     }
 
+    /**
+     * The renderer watches 32-block level-0 sections, not the 16-block sectors the bake uses, so the
+     * watch state has to be sampled on these keys.
+     */
+    private static java.util.List<Long> lvl0Keys(final Tracked tracked) {
+        final java.util.List<Long> keys = new java.util.ArrayList<>();
+        if (tracked.maxBX < tracked.minBX) {
+            return keys;
+        }
+        for (int x = tracked.minBX >> 5; x <= tracked.maxBX >> 5; x++) {
+            for (int y = tracked.minBY >> 5; y <= tracked.maxBY >> 5; y++) {
+                for (int z = tracked.minBZ >> 5; z <= tracked.maxBZ >> 5; z++) {
+                    keys.add(me.cortex.voxy.common.world.WorldEngine.getWorldSectionId(0, x, y, z));
+                }
+            }
+        }
+        return keys;
+    }
+
     private static void requestNodes(final Tracked tracked) {
         final Minecraft minecraft = Minecraft.getInstance();
         final long now = minecraft.level == null ? 0 : minecraft.level.getGameTime();
@@ -1183,7 +1202,7 @@ final class SableBaker {
             }
             int watched = 0;
             int total = 0;
-            for (final Long section : tracked.cachedBake.cellsBySection().keySet()) {
+            for (final Long section : lvl0Keys(tracked)) {
                 total++;
                 if (vrs.sableWatchState(section) != 0) {
                     watched++;
@@ -1346,6 +1365,16 @@ final class SableBaker {
                 node = vrs.isSableNodeKnown(nodeKey) ? "known" : "unknown";
             }
             out.add("    node=" + node);
+            if (vrs != null) {
+                int l0Watched = 0;
+                final java.util.List<Long> keys = lvl0Keys(tracked);
+                for (final Long k : keys) {
+                    if (vrs.sableWatchState(k) != 0) {
+                        l0Watched++;
+                    }
+                }
+                out.add("    lvl0 sections watched: " + l0Watched + "/" + keys.size());
+            }
             out.add(tracked.id + (tracked.present ? " [tracked]" : " [ghost]") + ": "
                     + WATCH_SUMMARY.getOrDefault(tracked.id, "not sampled yet (wait a frame)")
                     + ", baked=" + tracked.baked

@@ -516,6 +516,15 @@ public class VoxyRenderSystem {
         this.nodeManager.ensureTopLevel(pos);
     }
 
+    /**
+     * Queues the node unconditionally: AsyncNodeManager.insertTopLevelNode rebuilds a node that already
+     * exists, so this is a real refresh of the area (used to publish a ghost written after the node was
+     * built). Render thread only.
+     */
+    public void forceSableNode(final long pos) {
+        this.nodeManager.forceAddTopLevel(pos);
+    }
+
     /** Tells the node tree about a child that appeared without being watched. Render thread only. */
     public void forceSableChildChange(final me.cortex.voxy.common.world.WorldSection section) {
         this.nodeManager.forceChildChange(section);

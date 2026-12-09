@@ -701,6 +701,28 @@ public class AsyncNodeManager {
         }
     }
 
+    /** Queues an insert even when the node is already known, which makes the worker rebuild it. */
+    public void forceAddTopLevel(final long section) {
+        if (!this.running) {
+            return;
+        }
+        final long stamp = this.tlnLock.writeLock();
+        try {
+            int state = 0;
+            if (!this.tlnRem.remove(section)) {
+                state += this.tlnAdd.add(section) ? 1 : 0;
+            } else {
+                state -= 1;
+            }
+            this.knownTopLevels.add(section);
+            if (state != 0 && this.workCounter.getAndAdd(state) == 0) {
+                LockSupport.unpark(this.thread);
+            }
+        } finally {
+            this.tlnLock.unlockWrite(stamp);
+        }
+    }
+
     public void addTopLevel(long section) {//Only called from render thread
         if (!this.running) throw new IllegalStateException("Not running");
         long stamp = this.tlnLock.writeLock();
