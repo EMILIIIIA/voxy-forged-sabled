@@ -1217,27 +1217,13 @@ final class SableBaker {
                 }
             }
         }
-        if (PENDING_NODES.isEmpty() && NEXT_FRAME_ADDS.isEmpty()) {
-            return;
         Long key;
-        // AsyncNodeManager.insertTopLevelNode rebuilds a node that already exists, so a single
-        // ensure call is enough; no remove/add pair and no frame straddling needed.
+        // AsyncNodeManager.insertTopLevelNode rebuilds a node that already exists, so one ensure
+        // call per node is enough; no remove/add pair and no frame straddling needed.
         while ((key = PENDING_NODES.poll()) != null) {
             vrs.ensureSableNode(key);
         }
         NEXT_FRAME_ADDS.clear();
-            vrs.ensureSableNode(key);
-        }
-        while ((key = PENDING_NODES.poll()) != null) {
-            if (vrs.isSableNodeKnown(key)) {
-                // The node exists but was built before the ghost did: drop it so it is rebuilt from
-                // the current data, otherwise its cached children never include the new sections.
-                vrs.removeSableNode(key);
-                NEXT_FRAME_ADDS.add(key);
-            } else {
-                vrs.ensureSableNode(key);
-            }
-        }
     }
 
     /**
