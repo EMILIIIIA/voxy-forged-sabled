@@ -117,6 +117,8 @@ final class SableBaker {
         /** Sable still renders this structure itself right now. */
         boolean sableDrawing = true;
         int notDrawingScans;
+        /** Distance at which Sable last stopped drawing this structure (learned, used as a guard). */
+        double sableCutoff = -1;
         int minBX, minBY, minBZ, maxBX, maxBY, maxBZ;
 
         Tracked(final UUID id) {
@@ -344,16 +346,17 @@ final class SableBaker {
         } catch (final Throwable t) {
             return;
         }
+        final double dx = pose.position().x() - minecraft.player.getX();
+        final double dy = pose.position().y() - minecraft.player.getY();
+        final double dz = pose.position().z() - minecraft.player.getZ();
+        final double distanceSq = dx * dx + dy * dy + dz * dz;
         if (drawing) {
             tracked.notDrawingScans = 0;
             tracked.sableDrawing = true;
         } else if (++tracked.notDrawingScans >= 3) {
             tracked.sableDrawing = false;
+            tracked.sableCutoff = Math.sqrt(distanceSq);
         }
-        final double dx = pose.position().x() - minecraft.player.getX();
-        final double dy = pose.position().y() - minecraft.player.getY();
-        final double dz = pose.position().z() - minecraft.player.getZ();
-        final double distanceSq = dx * dx + dy * dy + dz * dz;
         if (!tracked.sableDrawing && tracked.cachedBake != null && distanceSq > 48.0 * 48.0) {
             flushCache(tracked);
         } else if (tracked.sableDrawing && tracked.baked) {
@@ -1059,7 +1062,23 @@ final class SableBaker {
             return false;
         }
         final Tracked tracked = TRACKED.get(id);
-        return tracked != null && !tracked.sableDrawing;
+        if (tracked == null || tracked.sableDrawing) {
+            return false;
+        }
+        // Guard against a stale "Sable is not drawing" flag on the way back: Sable resumes drawing
+        // around the distance at which it stopped, so once the player is clearly inside that distance
+        // the hull must be gone even if the visible-section count has not caught up yet.
+        final Minecraft minecraft = Minecraft.getInstance();
+        final double[] pose = tracked.cachedPose;
+        if (tracked.sableCutoff > 0 && pose != null && minecraft.player != null) {
+            final double dx = pose[0] - minecraft.player.getX();
+            final double dy = pose[1] - minecraft.player.getY();
+            final double dz = pose[2] - minecraft.player.getZ();
+            if (Math.sqrt(dx * dx + dy * dy + dz * dz) < tracked.sableCutoff - 12.0) {
+                return false;
+            }
+        }
+        return true;
     }
 
     static List<GhostBox> ghostBoxes() {

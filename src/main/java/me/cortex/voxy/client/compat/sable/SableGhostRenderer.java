@@ -7,35 +7,42 @@ import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import me.cortex.voxy.client.config.VoxyConfig;
 import me.cortex.voxy.common.world.other.Mapper;
-import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.world.level.block.state.BlockState;
 import org.joml.Matrix4f;
 
-import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
 /**
  * Draws ghost structures directly, instead of hoping Voxy's LOD section pipeline picks them up.
  *
- * <p>In-game reports showed the captured ghosts sitting in Voxy's store (a wireframe box drawn from
- * the captured cells is visible) while the ships themselves never appear, and only the structure Sable
- * still tracks renders. Rather than fight the LOD renderer, the ghost hull is meshed once from the
- * captured cells (exposed faces only, flat map colours) and drawn in the translucent stage with normal
- * depth testing, so terrain still occludes it and distant ghosts stay visible.</p>
+ * <p>In-game reports showed the captured ghosts sitting in Voxy's store while the ships themselves
+ * never appear, and only the structure Sable still tracks renders. Rather than fight the LOD renderer,
+ * the ghost hull is meshed once from the captured cells (exposed faces only) and drawn in the
+ * translucent stage with normal depth testing, so terrain still occludes it.</p>
+ *
+ * <p>Every quad keeps its own block colour plus a per-face shade (top bright, sides darker, bottom
+ * darkest), which is what makes the hull read as a shape instead of a flat silhouette.</p>
  */
 public final class SableGhostRenderer {
+    /** Per-quad layout: 12 floats of position (4 corners) + 3 floats of colour. */
+    private static final int QUAD_STRIDE = 15;
+
     private static final Map<UUID, Mesh> MESHES = new HashMap<>();
     private static final Map<Integer, float[]> COLOURS = new HashMap<>();
 
+    private static final float SHADE_TOP = 1.00f;
+    private static final float SHADE_SIDE_X = 0.80f;
+    private static final float SHADE_SIDE_Z = 0.68f;
+    private static final float SHADE_BOTTOM = 0.55f;
+
     private SableGhostRenderer() {}
 
-    /** Built once per ghost; flat float array of quads, 4 vertices of (x,y,z) each. */
-    record Mesh(float[] vertices, float r, float g, float b) {}
+    /** Built once per ghost; a flat array of quads, see {@link #QUAD_STRIDE}. */
+    record Mesh(float[] quads, int quadCount) {}
 
     /** (Re)meshes one ghost. Called when its cells are written, on the client thread. */
     static void build(final UUID id, final Map<Long, Long2LongOpenHashMap> cellsBySection, final Mapper mapper) {
@@ -56,31 +63,37 @@ public final class SableGhostRenderer {
                 return;
             }
 
-            final List<float[]> quads = new ArrayList<>(Math.min(4096, occupied.size() * 3));
-            final float[] colour = averageColour(cellsBySection, mapper);
+            final float[] quads = new float[occupied.size() * 4 * QUAD_STRIDE];
+            int at = 0;
             for (final long key : occupied) {
                 final int x = unpackX(key);
                 final int y = unpackY(key);
                 final int z = unpackZ(key);
-                // six neighbours; only the faces that point at air are worth drawing
-                if (!occupied.contains(pack(x + 1, y, z))) quads.add(quad(x + 1, y, z, Face.EAST));
-                if (!occupied.contains(pack(x - 1, y, z))) quads.add(quad(x, y, z, Face.WEST));
-                if (!occupied.contains(pack(x, y + 1, z))) quads.add(quad(x, y + 1, z, Face.UP));
-                if (!occupied.contains(pack(x, y - 1, z))) quads.add(quad(x, y, z, Face.DOWN));
-                if (!occupied.contains(pack(x, y, z + 1))) quads.add(quad(x, y, z + 1, Face.SOUTH));
-                if (!occupied.contains(pack(x, y, z - 1))) quads.add(quad(x, y, z, Face.NORTH));
+                final float[] colour = colourOf(blockIdAt(cellsBySection, x, y, z), mapper);
+                if (!occupied.contains(pack(x + 1, y, z))) {
+                    at = putQuad(quads, at, x + 1, y, z, Face.EAST, colour, SHADE_SIDE_X);
+                }
+                if (!occupied.contains(pack(x - 1, y, z))) {
+                    at = putQuad(quads, at, x, y, z, Face.WEST, colour, SHADE_SIDE_X);
+                }
+                if (!occupied.contains(pack(x, y + 1, z))) {
+                    at = putQuad(quads, at, x, y + 1, z, Face.UP, colour, SHADE_TOP);
+                }
+                if (!occupied.contains(pack(x, y - 1, z))) {
+                    at = putQuad(quads, at, x, y, z, Face.DOWN, colour, SHADE_BOTTOM);
+                }
+                if (!occupied.contains(pack(x, y, z + 1))) {
+                    at = putQuad(quads, at, x, y, z + 1, Face.SOUTH, colour, SHADE_SIDE_Z);
+                }
+                if (!occupied.contains(pack(x, y, z - 1))) {
+                    at = putQuad(quads, at, x, y, z, Face.NORTH, colour, SHADE_SIDE_Z);
+                }
             }
-            if (quads.isEmpty()) {
+            if (at == 0) {
                 MESHES.remove(id);
                 return;
             }
-            final float[] vertices = new float[quads.size() * 12];
-            int i = 0;
-            for (final float[] q : quads) {
-                System.arraycopy(q, 0, vertices, i, 12);
-                i += 12;
-            }
-            MESHES.put(id, new Mesh(vertices, colour[0], colour[1], colour[2]));
+            MESHES.put(id, new Mesh(quads, at / QUAD_STRIDE));
         } catch (final Throwable t) {
             MESHES.remove(id);
         }
@@ -97,10 +110,11 @@ public final class SableGhostRenderer {
 
     /** Draws every ghost hull. Camera-relative, straight into the translucent batch. */
     public static void render(final PoseStack poseStack, final MultiBufferSource buffers,
-                       final double cameraX, final double cameraY, final double cameraZ) {
+                              final double cameraX, final double cameraY, final double cameraZ) {
         if (MESHES.isEmpty() || !VoxyConfig.CONFIG.sableGhostHull) {
             return;
-        }        final VertexConsumer consumer = buffers.getBuffer(RenderType.debugQuads());
+        }
+        final VertexConsumer consumer = buffers.getBuffer(RenderType.debugQuads());
         poseStack.pushPose();
         poseStack.translate(-cameraX, -cameraY, -cameraZ);
         final Matrix4f matrix = poseStack.last().pose();
@@ -108,29 +122,27 @@ public final class SableGhostRenderer {
             if (!SableBaker.hullVisible(entry.getKey())) {
                 continue;
             }
-            final Mesh mesh = entry.getValue();
-            final int R = (int) (mesh.r() * 255);
-            final int G = (int) (mesh.g() * 255);
-            final int B = (int) (mesh.b() * 255);
-            final float[] v = mesh.vertices();
-            for (int i = 0; i + 11 < v.length; i += 12) {
-                consumer.addVertex(matrix, v[i], v[i + 1], v[i + 2]).setColor(R, G, B, 217);
-                consumer.addVertex(matrix, v[i + 3], v[i + 4], v[i + 5]).setColor(R, G, B, 217);
-                consumer.addVertex(matrix, v[i + 6], v[i + 7], v[i + 8]).setColor(R, G, B, 217);
-                consumer.addVertex(matrix, v[i + 9], v[i + 10], v[i + 11]).setColor(R, G, B, 217);
+            final float[] q = entry.getValue().quads();
+            for (int i = 0; i + QUAD_STRIDE - 1 < q.length; i += QUAD_STRIDE) {
+                final int r = (int) (q[i + 12] * 255.0f);
+                final int g = (int) (q[i + 13] * 255.0f);
+                final int b = (int) (q[i + 14] * 255.0f);
+                consumer.addVertex(matrix, q[i], q[i + 1], q[i + 2]).setColor(r, g, b, 255);
+                consumer.addVertex(matrix, q[i + 3], q[i + 4], q[i + 5]).setColor(r, g, b, 255);
+                consumer.addVertex(matrix, q[i + 6], q[i + 7], q[i + 8]).setColor(r, g, b, 255);
+                consumer.addVertex(matrix, q[i + 9], q[i + 10], q[i + 11]).setColor(r, g, b, 255);
             }
         }
         poseStack.popPose();
-
     }
 
     // ---------------------------------------------------------------------------------------------
 
     private enum Face { EAST, WEST, UP, DOWN, SOUTH, NORTH }
 
-    /** Four corners of one cell face, in world space (block coordinates). */
-    private static float[] quad(final int x, final int y, final int z, final Face face) {
-        return switch (face) {
+    private static int putQuad(final float[] out, final int at, final int x, final int y, final int z,
+                               final Face face, final float[] colour, final float shade) {
+        final float[] corners = switch (face) {
             case EAST -> new float[]{x, y, z, x, y, z + 1, x, y + 1, z + 1, x, y + 1, z};
             case WEST -> new float[]{x, y, z, x, y + 1, z, x, y + 1, z + 1, x, y, z + 1};
             case UP -> new float[]{x, y, z, x, y, z + 1, x + 1, y, z + 1, x + 1, y, z};
@@ -138,13 +150,47 @@ public final class SableGhostRenderer {
             case SOUTH -> new float[]{x, y, z, x + 1, y, z, x + 1, y + 1, z, x, y + 1, z};
             case NORTH -> new float[]{x, y, z, x, y + 1, z, x + 1, y + 1, z, x + 1, y, z};
         };
+        System.arraycopy(corners, 0, out, at, 12);
+        out[at + 12] = colour[0] * shade;
+        out[at + 13] = colour[1] * shade;
+        out[at + 14] = colour[2] * shade;
+        return at + QUAD_STRIDE;
+    }
+
+    /** Block id of one occupied cell, resolved from the section it belongs to. */
+    private static int blockIdAt(final Map<Long, Long2LongOpenHashMap> cellsBySection, final int x, final int y, final int z) {
+        final Long2LongOpenHashMap section = cellsBySection.get(sectionKey(x >> 4, y >> 4, z >> 4));
+        if (section == null) {
+            return 0;
+        }
+        final long value = section.getOrDefault(((y & 15) << 8) | ((z & 15) << 4) | (x & 15), 0L);
+        return Mapper.getBlockId(value);
+    }
+
+    /** Map colour of a block id, cached: ships are built from a handful of block types. */
+    private static float[] colourOf(final int blockId, final Mapper mapper) {
+        return COLOURS.computeIfAbsent(blockId, id -> {
+            try {
+                if (id > 0) {
+                    final BlockState state = mapper.getBlockStateFromBlockId(id);
+                    final int col = state.getMapColor(net.minecraft.world.level.EmptyBlockGetter.INSTANCE,
+                            net.minecraft.core.BlockPos.ZERO).col;
+                    return new float[]{((col >> 16) & 0xFF) / 255.0f, ((col >> 8) & 0xFF) / 255.0f,
+                            (col & 0xFF) / 255.0f};
+                }
+            } catch (final Throwable ignored) {
+            }
+            return new float[]{0.62f, 0.62f, 0.62f};
+        });
+    }
+
+    private static long sectionKey(final int sx, final int sy, final int sz) {
+        return ((long) (sy & 0x1FFFFF) << 42) | ((long) (sz & 0x1FFFFF) << 21) | (sx & 0x1FFFFF);
     }
 
     private static int[] sectionCoords(final long key) {
-        final int sx = sign21((int) (key & 0x1FFFFF));
-        final int sy = sign21((int) ((key >> 42) & 0x1FFFFF));
-        final int sz = sign21((int) ((key >> 21) & 0x1FFFFF));
-        return new int[]{sx, sy, sz};
+        return new int[]{sign21((int) (key & 0x1FFFFF)), sign21((int) ((key >> 42) & 0x1FFFFF)),
+                sign21((int) ((key >> 21) & 0x1FFFFF))};
     }
 
     private static int sign21(final int v) {
@@ -165,38 +211,5 @@ public final class SableGhostRenderer {
 
     private static int unpackZ(final long key) {
         return sign21((int) ((key >> 21) & 0x1FFFFF));
-    }
-
-    /** Average map colour of the structure's blocks, sampled so a big ship stays cheap. */
-    private static float[] averageColour(final Map<Long, Long2LongOpenHashMap> cellsBySection, final Mapper mapper) {
-        float r = 0.0f;
-        float g = 0.0f;
-        float b = 0.0f;
-        int samples = 0;
-        try {
-            outer:
-            for (final Long2LongOpenHashMap cells : cellsBySection.values()) {
-                for (final Long2LongMap.Entry cell : cells.long2LongEntrySet()) {
-                    final int blockId = Mapper.getBlockId(cell.getLongValue());
-                    if (blockId <= 0) {
-                        continue;
-                    }
-                    final BlockState state = mapper.getBlockStateFromBlockId(blockId);
-                    final int col = state.getMapColor(net.minecraft.world.level.EmptyBlockGetter.INSTANCE,
-                            net.minecraft.core.BlockPos.ZERO).col;
-                    r += ((col >> 16) & 0xFF) / 255.0f;
-                    g += ((col >> 8) & 0xFF) / 255.0f;
-                    b += (col & 0xFF) / 255.0f;
-                    if (++samples >= 512) {
-                        break outer;
-                    }
-                }
-            }
-        } catch (final Throwable ignored) {
-        }
-        if (samples == 0) {
-            return new float[]{0.62f, 0.62f, 0.62f};
-        }
-        return new float[]{r / samples, g / samples, b / samples};
     }
 }
