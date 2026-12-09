@@ -192,8 +192,13 @@ final class SableBaker {
             if (!tracked.present) {
                 continue;
             }
-            flushCache(tracked);
+            flushCache(tracked, !tracked.baked);
             SableGhostRegistry.of(engine).markRemoved(tracked.id);
+            if (!tracked.baked && tracked.cachedBake != null) {
+                // It was published once but then dropped (near field, or Sable briefly drew it):
+                // put it back, otherwise the ship is invisible until it is re-captured.
+                flushCache(tracked, true);
+            }
             tracked.sableDrawing = false;
             tracked.present = false;
             Logger.info("[Voxy] Sable structure " + tracked.id + " left the client"
@@ -358,11 +363,7 @@ final class SableBaker {
             tracked.sableCutoff = Math.sqrt(distanceSq);
         }
         if (!tracked.sableDrawing && tracked.cachedBake != null && distanceSq > 48.0 * 48.0) {
-            flushCache(tracked);
-        } else if (tracked.sableDrawing && tracked.baked) {
-            SableGhostRegistry.of(engine).dropShip(tracked.id);
-            SableGhostRenderer.drop(tracked.id);
-            tracked.baked = false;
+            flushCache(tracked, !tracked.baked);
         }
     }
 
@@ -408,14 +409,19 @@ final class SableBaker {
 
         // 3) Past the hand-over point: show the cached bake as LOD.
         if (distance >= minDistance * minDistance) {
-            flushCache(tracked);
+            flushCache(tracked, !tracked.baked);
         }
         return didWork;
     }
 
     /** Writes the cached bake into Voxy's world storage (idempotent until the next bake). */
     private static void flushCache(final Tracked tracked) {
-        if (!tracked.cacheIsFresh()) {
+        flushCache(tracked, false);
+    }
+
+    /** @param force write even when the cache was already flushed for this version */
+    private static void flushCache(final Tracked tracked, final boolean force) {
+        if (!force && !tracked.cacheIsFresh()) {
             return;
         }
         SableGhostRegistry.ShipBake bake = tracked.cachedBake;
