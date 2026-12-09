@@ -516,6 +516,20 @@ public class VoxyRenderSystem {
         this.nodeManager.ensureTopLevel(pos);
     }
 
+    /** True when the renderer already owns this node (so it has to be rebuilt, not added). */
+    public boolean isSableNodeKnown(final long pos) {
+        return this.nodeManager.isTopLevelKnown(pos);
+    }
+
+    /**
+     * Drops a node so it can be rebuilt from the current world data. Its children (and their geometry)
+     * are released; the caller must add it again on a later frame, otherwise the two operations cancel
+     * out inside AsyncNodeManager.
+     */
+    public void removeSableNode(final long pos) {
+        this.nodeManager.removeTopLevel(pos);
+    }
+
     public void setRenderDistance(int renderDistance) {
         this.renderDistanceTracker.setRenderDistance(renderDistance);
     }

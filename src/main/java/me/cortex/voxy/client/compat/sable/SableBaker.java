@@ -79,6 +79,8 @@ final class SableBaker {
     private static long bakeNanos;
     /** Top-level node keys that must exist in the renderer for a freshly written ghost. */
     private static final java.util.Queue<Long> PENDING_NODES = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    /** Nodes removed this frame, re-added on the next one (remove+add in one frame cancels out). */
+    private static final java.util.Queue<Long> NEXT_FRAME_ADDS = new java.util.concurrent.ConcurrentLinkedQueue<>();
     private static long bakeMaxNanos;
     private static int bakeCount;
 
@@ -115,6 +117,7 @@ final class SableBaker {
         int flushes;
         long hullUntil;
         long lastBakeTick;
+        long lastNodeRequestTick;
         double[] bakeVelocity;
         /** Sable still renders this structure itself right now. */
         boolean sableDrawing = true;
@@ -1126,6 +1129,12 @@ final class SableBaker {
     /** Write-path probe: how many of each structure's cells are really in Voxy's store right now. */
     /** Asks the renderer to own every top-level node the ghost touches (render thread drains these). */
     private static void requestNodes(final Tracked tracked) {
+        final Minecraft minecraft = Minecraft.getInstance();
+        final long now = minecraft.level == null ? 0 : minecraft.level.getGameTime();
+        if (now - tracked.lastNodeRequestTick < 100) {
+            return;
+        }
+        tracked.lastNodeRequestTick = now;
         if (tracked.maxBX < tracked.minBX) {
             return;
         }
@@ -1140,16 +1149,30 @@ final class SableBaker {
 
     /** Render thread: forwards the pending node requests to Voxy. */
     static void drainNodeRequests() {
-        if (PENDING_NODES.isEmpty()) {
+        if (PENDING_NODES.isEmpty() && NEXT_FRAME_ADDS.isEmpty()) {
             return;
         }
         final var vrs = me.cortex.voxy.client.core.IGetVoxyRenderSystem.getNullable();
         if (vrs == null) {
+            PENDING_NODES.clear();
+            NEXT_FRAME_ADDS.clear();
             return;
         }
         Long key;
-        while ((key = PENDING_NODES.poll()) != null) {
+        // Re-add what was dropped last frame first: adding and removing in the same frame cancels
+        // out inside AsyncNodeManager, so the two halves of a rebuild must straddle a frame.
+        while ((key = NEXT_FRAME_ADDS.poll()) != null) {
             vrs.ensureSableNode(key);
+        }
+        while ((key = PENDING_NODES.poll()) != null) {
+            if (vrs.isSableNodeKnown(key)) {
+                // The node exists but was built before the ghost did: drop it so it is rebuilt from
+                // the current data, otherwise its cached children never include the new sections.
+                vrs.removeSableNode(key);
+                NEXT_FRAME_ADDS.add(key);
+            } else {
+                vrs.ensureSableNode(key);
+            }
         }
     }
 
