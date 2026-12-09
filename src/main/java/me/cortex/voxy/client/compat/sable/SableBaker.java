@@ -756,6 +756,12 @@ final class SableBaker {
         int minY = Integer.MAX_VALUE;
         int minZ = Integer.MAX_VALUE;
         int maxX = Integer.MIN_VALUE;
+        final org.joml.Vector3d posePos;
+        final org.joml.Vector3d rotPoint;
+        final org.joml.Vector3d scale;
+        final org.joml.Quaterniond invOrientation;
+        final boolean axisAligned;
+        final org.joml.Vector3d scratch = new org.joml.Vector3d();
         int maxY = Integer.MIN_VALUE;
         int maxZ = Integer.MIN_VALUE;
 
@@ -767,6 +773,11 @@ final class SableBaker {
             this.pose = pose;
             this.tracked = tracked;
             this.maxBlocks = maxBlocks;
+            this.posePos = new org.joml.Vector3d(pose.position());
+            this.rotPoint = new org.joml.Vector3d(pose.rotationPoint());
+            this.scale = new org.joml.Vector3d(pose.scale());
+            this.invOrientation = new org.joml.Quaterniond(pose.orientation()).invert();
+            this.axisAligned = Math.abs(this.invOrientation.w) > 0.9999;
         }
 
         void track(final int x, final int y, final int z) {
@@ -776,6 +787,26 @@ final class SableBaker {
             if (x > this.maxX) this.maxX = x;
             if (y > this.maxY) this.maxY = y;
             if (z > this.maxZ) this.maxZ = z;
+        }
+
+        /**
+         * Tests a world-space point against the block's real (rotated) volume in plot space.
+         * Inverse of the render transform: local = rotationPoint + R^-1 * (world - position) / scale.
+         */
+        boolean insideBlock(final double wx, final double wy, final double wz,
+                            final double blockX, final double blockY, final double blockZ) {
+            final org.joml.Vector3d v = this.scratch.set(wx - this.posePos.x, wy - this.posePos.y, wz - this.posePos.z);
+            this.invOrientation.transform(v);
+            final double sx = this.scale.x == 0.0 ? 1.0 : this.scale.x;
+            final double sy = this.scale.y == 0.0 ? 1.0 : this.scale.y;
+            final double sz = this.scale.z == 0.0 ? 1.0 : this.scale.z;
+            final double lx = this.rotPoint.x + v.x / sx;
+            final double ly = this.rotPoint.y + v.y / sy;
+            final double lz = this.rotPoint.z + v.z / sz;
+            final double eps = 1.0E-4;
+            return lx >= blockX - eps && lx <= blockX + 1.0 + eps
+                    && ly >= blockY - eps && ly <= blockY + 1.0 + eps
+                    && lz >= blockZ - eps && lz <= blockZ + 1.0 + eps;
         }
     }
 
@@ -816,7 +847,6 @@ final class SableBaker {
     private static void emitBlock(final BakeCursor cursor, final int blockX, final int blockY, final int blockZ,
                                   final int blockId) {
         final SableGhostRegistry.ShipBakeBuilder builder = cursor.builder;
-        final Mapper mapper = cursor.mapper;
         final int biomeId = cursor.biomeId;
         final Pose3dc pose = cursor.pose;
         final Tracked tracked = cursor.tracked;
@@ -824,7 +854,7 @@ final class SableBaker {
         final double oy = tracked.offsetY;
         final double oz = tracked.offsetZ;
 
-        // Transform the block's eight corners so rotated structures do not fall apart into gaps.
+        // World-space bounds of the rotated block cube.
         int i = 0;
         for (int dx = 0; dx < 2; dx++) {
             for (int dy = 0; dy < 2; dy++) {
@@ -834,8 +864,12 @@ final class SableBaker {
                 }
             }
         }
-        double minX = Double.MAX_VALUE, minY = Double.MAX_VALUE, minZ = Double.MAX_VALUE;
-        double maxX = -Double.MAX_VALUE, maxY = -Double.MAX_VALUE, maxZ = -Double.MAX_VALUE;
+        double minX = Double.MAX_VALUE;
+        double minY = Double.MAX_VALUE;
+        double minZ = Double.MAX_VALUE;
+        double maxX = -Double.MAX_VALUE;
+        double maxY = -Double.MAX_VALUE;
+        double maxZ = -Double.MAX_VALUE;
         for (final Vector3d corner : CORNERS) {
             minX = Math.min(minX, corner.x);
             minY = Math.min(minY, corner.y);
@@ -844,7 +878,6 @@ final class SableBaker {
             maxY = Math.max(maxY, corner.y);
             maxZ = Math.max(maxZ, corner.z);
         }
-
         final int x0 = Mth.floor(minX);
         final int y0 = Mth.floor(minY);
         final int z0 = Mth.floor(minZ);
@@ -855,17 +888,41 @@ final class SableBaker {
         cursor.track(x0, y0, z0);
         cursor.track(x1, y1, z1);
         if (volume <= 1) {
+            // Axis aligned (or rotated by a multiple of 90 degrees): the block covers exactly one
+            // cell, no dilation at all.
             builder.add(x0, y0, z0, blockId, biomeId);
-        } else if (volume <= 8) {
-            for (int x = x0; x <= x1; x++) {
-                for (int y = y0; y <= y1; y++) {
-                    for (int z = z0; z <= z1; z++) {
+            return;
+        }
+        if (cursor.axisAligned) {
+            // Nearly axis aligned: one cell, at the block's centre. Filling the whole bounding box
+            // here is what made one-block-thick wings render two cells thick.
+            builder.add(Mth.floor((minX + maxX) * 0.5), Mth.floor((minY + maxY) * 0.5),
+                    Mth.floor((minZ + maxZ) * 0.5), blockId, biomeId);
+            return;
+        }
+        // Rotated: test the candidate cells against the block's real (rotated) volume instead of
+        // filling its bounding box. A thin wing then becomes a one-cell-thick diagonal instead of
+        // a two-cell-thick slab.
+        if (volume > 27) {
+            builder.add(Mth.floor((minX + maxX) * 0.5), Mth.floor((minY + maxY) * 0.5),
+                    Mth.floor((minZ + maxZ) * 0.5), blockId, biomeId);
+            return;
+        }
+        int emitted = 0;
+        for (int x = x0; x <= x1; x++) {
+            for (int y = y0; y <= y1; y++) {
+                for (int z = z0; z <= z1; z++) {
+                    if (cursor.insideBlock(x + 0.5, y + 0.5, z + 0.5,
+                            blockX + ox, blockY + oy, blockZ + oz)) {
                         builder.add(x, y, z, blockId, biomeId);
+                        emitted++;
                     }
                 }
             }
-        } else {
-            // Huge or heavily rotated block: a single voxel is plenty at LOD range.
+        }
+        if (emitted == 0) {
+            // Fully covered by no cell centre (very thin sliver): fall back to the closest cell so
+            // the block is not dropped.
             builder.add(Mth.floor((minX + maxX) * 0.5), Mth.floor((minY + maxY) * 0.5),
                     Mth.floor((minZ + maxZ) * 0.5), blockId, biomeId);
         }
