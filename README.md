@@ -68,6 +68,9 @@ Config keys in `config/voxy-config.json`:
 | `sableGhostPruneBlocks` | `96` | within this distance an unknown ghost may be pruned (`0` = derive from Sable's tracking range) |
 | `sableGhostPruneTicks` | `0` | pruning is opt-in: set e.g. `600` to drop a ghost that has been absent for 30 s while its chunk is loaded, `0` = never prune |
 | `sableGhostHull` | `true` | draw the bridge's own flat-coloured hull while Sable reports no visible sections for a structure (fills the band before Voxy takes over); `false` = Voxy-only |
+| `sableGhostEntityProxy` | `false` | bake a flat stand-in disc for renderer-drawn block entities (Sable propellers); they have no blocks to bake otherwise |
+| `sableGhostProxyBlock` | `minecraft:iron_block` | block used for that disc |
+| `sableGhostProxyRadius` | `1` | radius of that disc in blocks (0-4) |
 
 How far a ghost can be baked depends on what the client actually receives: Sable only syncs sub-levels
 inside its `sub_level_tracking_range` (server side, `config/sable-common.toml`, default `320` blocks). Raise

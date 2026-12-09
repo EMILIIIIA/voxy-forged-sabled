@@ -834,6 +834,56 @@ final class SableBaker {
     }
 
     /** @return {@code false} when the structure is larger than the configured block budget. */
+    /** Flat stand-in discs for block entities that are drawn by a renderer (Sable propellers). */
+    private static void addEntityProxies(final LevelChunk chunk, final BakeCursor cursor) {
+        final BlockState proxy = SableEntityProxy.proxyState();
+        if (proxy == null) {
+            return;
+        }
+        final int proxyId = cursor.mapper.getIdForBlockState(proxy);
+        final int radius = Math.max(0, Math.min(4, VoxyConfig.CONFIG.sableGhostProxyRadius));
+        try {
+            for (final Map.Entry<net.minecraft.core.BlockPos, net.minecraft.world.level.block.entity.BlockEntity> entry
+                    : chunk.getBlockEntities().entrySet()) {
+                if (!SableEntityProxy.isPropeller(entry.getValue())) {
+                    continue;
+                }
+                final net.minecraft.core.Direction.Axis axis = SableEntityProxy.discAxis(entry.getValue());
+                final net.minecraft.core.BlockPos pos = entry.getKey();
+                for (int i = -radius; i <= radius; i++) {
+                    for (int j = -radius; j <= radius; j++) {
+                        if (i * i + j * j > radius * radius) {
+                            continue;
+                        }
+                        int x = pos.getX();
+                        int y = pos.getY();
+                        int z = pos.getZ();
+                        switch (axis == null ? net.minecraft.core.Direction.Axis.Y : axis) {
+                            case X -> {
+                                y += i;
+                                z += j;
+                            }
+                            case Y -> {
+                                x += i;
+                                z += j;
+                            }
+                            case Z -> {
+                                x += i;
+                                y += j;
+                            }
+                        }
+                        if (++cursor.blocks > cursor.maxBlocks) {
+                            cursor.overflow = true;
+                            return;
+                        }
+                        emitBlock(cursor, x, y, z, proxyId);
+                    }
+                }
+            }
+        } catch (final Throwable ignored) {
+        }
+    }
+
     private static boolean bakeChunk(final LevelChunk chunk, final BakeCursor cursor) {
         final it.unimi.dsi.fastutil.longs.Long2ObjectMap<BlockState> overrides = collectBlockEntityOverrides(chunk);
         final LevelChunkSection[] sections = chunk.getSections();
@@ -869,6 +919,9 @@ final class SableBaker {
                     }
                 }
             }
+        }
+        if (VoxyConfig.CONFIG.sableGhostEntityProxy) {
+            addEntityProxies(chunk, cursor);
         }
         return true;
     }
