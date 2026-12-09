@@ -1182,28 +1182,50 @@ final class SableBaker {
      * at all. Not tied to any Sable structure.
      */
     static java.util.List<String> testBlob() {
-        final java.util.List<String> out = new java.util.ArrayList<>();
         final Minecraft minecraft = Minecraft.getInstance();
-        if (engine == null || minecraft.player == null || minecraft.level == null) {
-            out.add("blob: no engine or player");
-            return out;
+        if (minecraft.player == null) {
+            return java.util.List.of("blob: no player");
         }
         final var player = minecraft.player;
         final double dirX = -Math.sin(Math.toRadians(player.getYRot()));
         final double dirZ = Math.cos(Math.toRadians(player.getYRot()));
-        final int cx = (int) Math.floor(player.getX() + dirX * 96.0);
-        final int cz = (int) Math.floor(player.getZ() + dirZ * 96.0);
-        final int cy = (int) Math.floor(player.getY()) + 6;
+        return testBlobAt(16, (int) Math.floor(player.getX() + dirX * 96.0),
+                (int) Math.floor(player.getY()) + 6, (int) Math.floor(player.getZ() + dirZ * 96.0));
+    }
+
+    /** Debug: same blob, but at the location of the first ghost (to separate data from location). */
+    static java.util.List<String> testBlobAtGhost() {
+        for (final Tracked tracked : TRACKED.values()) {
+            if (tracked.cachedPose == null) {
+                continue;
+            }
+            final double[] pose = tracked.cachedPose;
+            return testBlobAt(8, (int) Math.floor(pose[0]) - 4, (int) Math.floor(pose[1]) - 4,
+                    (int) Math.floor(pose[2]) - 4);
+        }
+        return java.util.List.of("blobhere: no ghost to place it at");
+    }
+
+    private static java.util.List<String> testBlobAt(final int size, final int cx0, final int cy0, final int cz0) {
+        final java.util.List<String> out = new java.util.ArrayList<>();
+        final Minecraft minecraft = Minecraft.getInstance();
+        if (engine == null || minecraft.level == null) {
+            out.add("blob: no engine");
+            return out;
+        }
+        final int cx = cx0 - (cx0 & 15);
+        final int cy = cy0 - (cy0 & 15);
+        final int cz = cz0 - (cz0 & 15);
         final int blockId = engine.getMapper().getIdForBlockState(
                 net.minecraft.world.level.block.Blocks.GOLD_BLOCK.defaultBlockState());
         final Map<Long, it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap> cells = new HashMap<>();
         long count = 0;
-        for (int x = 0; x < 16; x++) {
-            for (int y = 0; y < 16; y++) {
-                for (int z = 0; z < 16; z++) {
-                    final int wx = cx + x;
-                    final int wy = cy + y;
-                    final int wz = cz + z;
+        for (int x = 0; x < size; x++) {
+            for (int y = 0; y < size; y++) {
+                for (int z = 0; z < size; z++) {
+                    final int wx = cx0 + x;
+                    final int wy = cy0 + y;
+                    final int wz = cz0 + z;
                     final long key = ((long) ((wy >> 4) & 0x1FFFFF) << 42)
                             | ((long) ((wz >> 4) & 0x1FFFFF) << 21) | ((wx >> 4) & 0x1FFFFF);
                     final int idx = ((wy & 15) << 8) | ((wz & 15) << 4) | (wx & 15);
@@ -1216,7 +1238,7 @@ final class SableBaker {
         }
         final UUID id = java.util.UUID.nameUUIDFromBytes("voxy-sable-test-blob".getBytes());
         final SableGhostRegistry.ShipBake bake = new SableGhostRegistry.ShipBake(cells, count);
-        final double[] pose = {cx + 8.0, cy + 8.0, cz + 8.0, 0.0, 0.0, 0.0, 1.0};
+        final double[] pose = {cx0 + size * 0.5, cy0 + size * 0.5, cz0 + size * 0.5, 0.0, 0.0, 0.0, 1.0};
         SableGhostRegistry.of(engine).setShipBlocks(id, bake, pose, false);
         SableGhostRenderer.build(id, cells, engine.getMapper());
         final Tracked tracked = new Tracked(id);
@@ -1225,16 +1247,16 @@ final class SableBaker {
         tracked.present = false;
         tracked.sableDrawing = false;
         tracked.baked = true;
-        tracked.minBX = cx;
-        tracked.minBY = cy;
-        tracked.minBZ = cz;
-        tracked.maxBX = cx + 15;
-        tracked.maxBY = cy + 15;
-        tracked.maxBZ = cz + 15;
+        tracked.minBX = cx0;
+        tracked.minBY = cy0;
+        tracked.minBZ = cz0;
+        tracked.maxBX = cx0 + size - 1;
+        tracked.maxBY = cy0 + size - 1;
+        tracked.maxBZ = cz0 + size - 1;
         TRACKED.put(id, tracked);
         requestNodes(tracked);
-        out.add("blob: " + count + " cells at " + cx + " " + cy + " " + cz
-                + " (96 blocks ahead, " + (int) Math.sqrt(96.0 * 96.0) + " blocks away)");
+        out.add("blob: " + count + " cells at " + cx0 + " " + cy0 + " " + cz0
+                + " (sections start " + cx + " " + cy + " " + cz + ")");
         return out;
     }
 

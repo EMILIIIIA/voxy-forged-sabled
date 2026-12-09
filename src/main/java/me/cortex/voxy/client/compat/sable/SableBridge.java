@@ -41,6 +41,18 @@ public final class SableBridge {
         return present;
     }
 
+    /** Debug: writes the blob at the first ghost's position, to separate data from location. */
+    public static java.util.List<String> testBlobAtGhost() {
+        if (!isPresent() || disabledAfterFailure || !VoxyConfig.CONFIG.sableCompat) {
+            return java.util.List.of("blobhere: Sable bridge is not active");
+        }
+        try {
+            return SableBaker.testBlobAtGhost();
+        } catch (final Throwable t) {
+            return java.util.List.of("blobhere failed: " + t);
+        }
+    }
+
     /** Debug: writes a 16^3 gold block through the ghost path ~96 blocks ahead. */
     public static java.util.List<String> testBlob() {
         if (!isPresent() || disabledAfterFailure || !VoxyConfig.CONFIG.sableCompat) {
