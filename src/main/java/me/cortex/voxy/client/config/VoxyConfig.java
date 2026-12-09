@@ -157,9 +157,13 @@ public class VoxyConfig {
     // How captured ghosts are displayed: "voxy" = written into the LOD store and drawn by Voxy (native
     // look, but a freshly written ghost only shows up once Voxy rebuilds that part of its node tree),
     // "hull" = drawn by the bridge itself (immediate, flat colour, no textures), "both" = both.
-    public String sableGhostRenderMode = "voxy";
+    public String sableGhostRenderMode = "both";
     // Legacy switch, kept for older configs: equivalent to sableGhostRenderMode = "voxy"/"hull".
     public boolean sableGhostHull = true;
+    // In "both" mode the bridge's own hull covers the hand-over window and then steps aside:
+    // Voxy needs a while to rebuild the render tree before it draws a freshly written ghost, and
+    // during that window nothing would be visible otherwise. 0 = keep the hull forever.
+    public int sableGhostHullHoldSeconds = 15;
 
     private static VoxyConfig loadOrCreate() {
         if (VoxyCommon.isAvailable()) {
@@ -248,6 +252,7 @@ public class VoxyConfig {
             this.sableGhostRenderMode = "voxy";
         }
         this.sableGhostDebugBoxes = false;
+        this.sableGhostHullHoldSeconds = Math.clamp(this.sableGhostHullHoldSeconds, 0, 600);
     }
 
     public int getLodRenderDistanceBlocks() {

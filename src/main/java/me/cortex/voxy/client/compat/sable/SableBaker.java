@@ -110,6 +110,7 @@ final class SableBaker {
         /** Game time of the last scan that still had the structure. */
         long lastSeenTick;
         int flushes;
+        long hullUntil;
         int minBX, minBY, minBZ, maxBX, maxBY, maxBZ;
 
         Tracked(final UUID id) {
@@ -353,6 +354,8 @@ final class SableBaker {
         }
         SableGhostRegistry.of(engine).setShipBlocks(tracked.id, tracked.cachedBake, tracked.cachedPose, tracked.present);
         SableGhostRenderer.build(tracked.id, tracked.cachedBake.cellsBySection(), engine.getMapper());
+        tracked.hullUntil = Minecraft.getInstance().level == null ? 0
+                : Minecraft.getInstance().level.getGameTime() + VoxyConfig.CONFIG.sableGhostHullHoldSeconds * 20L;
         tracked.flushedVersion = tracked.cacheVersion;
         tracked.baked = true;
         tracked.pose = tracked.cachedPose;
@@ -854,6 +857,27 @@ final class SableBaker {
 
     /** Bounds of one captured ghost, for the diagnostic overlay. */
     record GhostBox(boolean ghost, int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {}
+
+    /** Whether the bridge's own hull should be drawn for this ghost right now. */
+    static boolean hullVisible(final UUID id) {
+        final String mode = VoxyConfig.CONFIG.sableGhostRenderMode;
+        if (mode.equals("hull")) {
+            return true;
+        }
+        if (!mode.equals("both")) {
+            return false;
+        }
+        final int hold = VoxyConfig.CONFIG.sableGhostHullHoldSeconds;
+        if (hold <= 0) {
+            return true;
+        }
+        final Tracked tracked = TRACKED.get(id);
+        final Minecraft minecraft = Minecraft.getInstance();
+        if (tracked == null || minecraft.level == null) {
+            return false;
+        }
+        return minecraft.level.getGameTime() < tracked.hullUntil;
+    }
 
     static List<GhostBox> ghostBoxes() {
         final List<GhostBox> out = new java.util.ArrayList<>();

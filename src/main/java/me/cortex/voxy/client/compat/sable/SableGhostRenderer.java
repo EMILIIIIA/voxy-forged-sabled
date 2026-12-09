@@ -106,7 +106,11 @@ public final class SableGhostRenderer {
         poseStack.pushPose();
         poseStack.translate(-cameraX, -cameraY, -cameraZ);
         final Matrix4f matrix = poseStack.last().pose();
-        for (final Mesh mesh : MESHES.values()) {
+        for (final Map.Entry<UUID, Mesh> entry : MESHES.entrySet()) {
+            if (!SableBaker.hullVisible(entry.getKey())) {
+                continue;
+            }
+            final Mesh mesh = entry.getValue();
             final int R = (int) (mesh.r() * 255);
             final int G = (int) (mesh.g() * 255);
             final int B = (int) (mesh.b() * 255);
