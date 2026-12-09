@@ -66,6 +66,18 @@ public final class SableBridge {
     }
 
     /** Debug: writes the blob at the first ghost''s position, to separate data from location. */
+    /** Debug: blob beside the first ghost, at the same height. */
+    public static java.util.List<String> testBlobSide() {
+        if (!isPresent() || disabledAfterFailure || !VoxyConfig.CONFIG.sableCompat) {
+            return java.util.List.of("blobside: Sable bridge is not active");
+        }
+        try {
+            return SableBaker.testBlobSide();
+        } catch (final Throwable t) {
+            return java.util.List.of("blobside failed: " + t);
+        }
+    }
+
     public static java.util.List<String> testBlobAtGhost() {
         if (!isPresent() || disabledAfterFailure || !VoxyConfig.CONFIG.sableCompat) {
             return java.util.List.of("blobhere: Sable bridge is not active");
