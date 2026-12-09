@@ -25,7 +25,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * </ul>
  */
 public final class SableBlockEntityLodCompat {
-    private record MaterialAccess(Method getMaterial, Method hasCustomMaterial) {}
+    private record MaterialAccess(Method getMaterial, Method hasCustomMaterial, Method getConsumedItem) {}
 
     /** Method handles per block-entity class; null entries mean "not a copycat". */
     private static final Map<Class<?>, MaterialAccess> CACHE = new ConcurrentHashMap<>();
@@ -41,8 +41,13 @@ public final class SableBlockEntityLodCompat {
                 custom = type.getMethod("hasCustomMaterial");
             } catch (final NoSuchMethodException ignored) {
             }
+            Method consumed = null;
+            try {
+                consumed = type.getMethod("getConsumedItem");
+            } catch (final NoSuchMethodException ignored) {
+            }
             if (material.getReturnType() == BlockState.class) {
-                return new MaterialAccess(material, custom);
+                return new MaterialAccess(material, custom, consumed);
             }
         } catch (final Throwable ignored) {
         }
@@ -66,13 +71,25 @@ public final class SableBlockEntityLodCompat {
                 return null;
             }
             final Object material = access.getMaterial().invoke(blockEntity);
-            if (material instanceof BlockState state && !state.isAir()) {
+            if (material instanceof BlockState direct && !direct.isAir()) {
+                final BlockState state = direct;
                 if (!logged) {
                     logged = true;
                     Logger.info("[Voxy] Copycat block entities will keep their camouflage in the LOD store ("
                             + blockEntity.getClass().getSimpleName() + ")");
                 }
                 return state;
+            }
+            // Some copycats only carry an item (the material stack) rather than a state.
+            if (access.getConsumedItem() != null) {
+                final Object stack = access.getConsumedItem().invoke(blockEntity);
+                if (stack instanceof net.minecraft.world.item.ItemStack itemStack && !itemStack.isEmpty()
+                        && itemStack.getItem() instanceof net.minecraft.world.item.BlockItem blockItem) {
+                    final BlockState state = blockItem.getBlock().defaultBlockState();
+                    if (!state.isAir()) {
+                        return state;
+                    }
+                }
             }
         } catch (final Throwable ignored) {
         }

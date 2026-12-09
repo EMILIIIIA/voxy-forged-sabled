@@ -71,6 +71,8 @@ final class SableBaker {
 
     private static WorldEngine engine;
     private static int biomeId = -1;
+    private static long blockEntitiesSeen;
+    private static long blockEntitiesResolved;
     private static long lastScanTick = -1_000_000L;
     private static int cursor;
     private static boolean warnedNoPlot;
@@ -819,6 +821,7 @@ final class SableBaker {
         try {
             for (final Map.Entry<net.minecraft.core.BlockPos, net.minecraft.world.level.block.entity.BlockEntity> entry
                     : chunk.getBlockEntities().entrySet()) {
+                blockEntitiesSeen++;
                 final BlockState override = SableBlockEntityLodCompat.overrideFor(entry.getValue());
                 if (override == null) {
                     continue;
@@ -827,6 +830,7 @@ final class SableBaker {
                     map = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
                 }
                 map.put(entry.getKey().asLong(), override);
+                blockEntitiesResolved++;
             }
         } catch (final Throwable ignored) {
         }
@@ -1184,6 +1188,7 @@ final class SableBaker {
     /** Write-path probe: how many of each structure's cells are really in Voxy's store right now. */
     static void appendProbe(final List<String> out) {
         if (engine == null) {
+        out.add("blockEntities: seen=" + blockEntitiesSeen + " resolved=" + blockEntitiesResolved);
             out.add("probe: no Voxy engine for this level");
             return;
         }
