@@ -813,8 +813,29 @@ final class SableBaker {
         }
     }
 
+    /** Block-entity appearances (Create copycats) keyed by block position, or null when unused. */
+    private static it.unimi.dsi.fastutil.longs.Long2ObjectMap<BlockState> collectBlockEntityOverrides(final LevelChunk chunk) {
+        it.unimi.dsi.fastutil.longs.Long2ObjectMap<BlockState> map = null;
+        try {
+            for (final Map.Entry<net.minecraft.core.BlockPos, net.minecraft.world.level.block.entity.BlockEntity> entry
+                    : chunk.getBlockEntities().entrySet()) {
+                final BlockState override = SableBlockEntityLodCompat.overrideFor(entry.getValue());
+                if (override == null) {
+                    continue;
+                }
+                if (map == null) {
+                    map = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
+                }
+                map.put(entry.getKey().asLong(), override);
+            }
+        } catch (final Throwable ignored) {
+        }
+        return map;
+    }
+
     /** @return {@code false} when the structure is larger than the configured block budget. */
     private static boolean bakeChunk(final LevelChunk chunk, final BakeCursor cursor) {
+        final it.unimi.dsi.fastutil.longs.Long2ObjectMap<BlockState> overrides = collectBlockEntityOverrides(chunk);
         final LevelChunkSection[] sections = chunk.getSections();
         final int minSection = chunk.getLevel().getMinSection();
         final int chunkBlockX = chunk.getPos().x << 4;
@@ -838,8 +859,13 @@ final class SableBaker {
                             cursor.overflow = true;
                             return false;
                         }
-                        emitBlock(cursor, chunkBlockX + x, sectionY + y, chunkBlockZ + z,
-                                cursor.mapper.getIdForBlockState(state));
+                        final int bx = chunkBlockX + x;
+                        final int by = sectionY + y;
+                        final int bz = chunkBlockZ + z;
+                        final BlockState override = overrides == null ? null
+                                : overrides.get(net.minecraft.core.BlockPos.asLong(bx, by, bz));
+                        emitBlock(cursor, bx, by, bz,
+                                cursor.mapper.getIdForBlockState(override != null ? override : state));
                     }
                 }
             }
