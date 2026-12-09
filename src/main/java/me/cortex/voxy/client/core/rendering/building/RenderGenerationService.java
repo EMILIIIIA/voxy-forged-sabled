@@ -186,6 +186,35 @@ public class RenderGenerationService {
                 me.cortex.voxy.common.Logger.info("[Voxy] Sable ghost mesh: "
                         + me.cortex.voxy.common.world.WorldEngine.pprintPos(task.position)
                         + " nonAir=" + nonAir + " emptyMesh=" + mesh.isEmpty());
+                {
+                    final it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap counts = new it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap();
+                    final long[] idsArr = section.copyData();
+                    for (int i = 0; i < idsArr.length; i++) {
+                        final int blockId = me.cortex.voxy.common.world.other.Mapper.getBlockId(idsArr[i]);
+                        if (blockId != 0) {
+                            counts.addTo(blockId, 1);
+                        }
+                    }
+                    int shown = 0;
+                    for (final it.unimi.dsi.fastutil.ints.Int2IntMap.Entry entry : counts.int2IntEntrySet()) {
+                        if (shown++ >= 8) {
+                            break;
+                        }
+                        String blockName = "?";
+                        boolean hasModel = false;
+                        try {
+                            final var state = this.world.getMapper().getBlockStateFromBlockId(entry.getIntKey());
+                            blockName = net.minecraft.core.registries.BuiltInRegistries.BLOCK
+                                    .getKey(state.getBlock()).toString();
+                            hasModel = this.modelBakery.factory.hasModelForBlockId(entry.getIntKey());
+                        } catch (final Throwable ignored) {
+                        }
+                        me.cortex.voxy.common.Logger.info("[Voxy] Sable ghost block: "
+                                + me.cortex.voxy.common.world.WorldEngine.pprintPos(task.position)
+                                + " " + blockName + " cells=" + entry.getIntValue()
+                                + " hasModel=" + hasModel);
+                    }
+                }
             }
         } catch (IdNotYetComputedException e) {
             if (me.cortex.voxy.common.compat.sable.SableGhostRegistry.INTERESTING.contains(task.position)) {
