@@ -154,6 +154,11 @@ public class VoxyConfig {
     public boolean sableGhostDebugBoxes = true;
     // Draw the ghost hulls directly instead of relying on Voxy's LOD section renderer (which, in
     // testing, kept the captured cells in its store but did not draw some of them).
+    // How captured ghosts are displayed: "voxy" = written into the LOD store and drawn by Voxy (native
+    // look, but a freshly written ghost only shows up once Voxy rebuilds that part of its node tree),
+    // "hull" = drawn by the bridge itself (immediate, flat colour, no textures), "both" = both.
+    public String sableGhostRenderMode = "voxy";
+    // Legacy switch, kept for older configs: equivalent to sableGhostRenderMode = "voxy"/"hull".
     public boolean sableGhostHull = true;
 
     private static VoxyConfig loadOrCreate() {
@@ -234,6 +239,15 @@ public class VoxyConfig {
         this.sableServerRangeBlocks = Math.clamp(this.sableServerRangeBlocks, 0, 16384);
         this.sableGhostPruneBlocks = Math.clamp(this.sableGhostPruneBlocks, 0, 4096);
         this.sableGhostPruneTicks = Math.clamp(this.sableGhostPruneTicks, 0, 20 * 600);
+        if (this.sableGhostRenderMode == null) {
+            this.sableGhostRenderMode = "voxy";
+        }
+        this.sableGhostRenderMode = this.sableGhostRenderMode.toLowerCase(java.util.Locale.ROOT);
+        if (!this.sableGhostRenderMode.equals("voxy") && !this.sableGhostRenderMode.equals("hull")
+                && !this.sableGhostRenderMode.equals("both")) {
+            this.sableGhostRenderMode = "voxy";
+        }
+        this.sableGhostDebugBoxes = false;
     }
 
     public int getLodRenderDistanceBlocks() {
