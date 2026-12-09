@@ -516,6 +516,11 @@ public class VoxyRenderSystem {
         this.nodeManager.ensureTopLevel(pos);
     }
 
+    /** Router watch state for a section: 0 means Voxy ignores block updates for it. */
+    public int sableWatchState(final long pos) {
+        return this.nodeManager.watchState(pos);
+    }
+
     /** True when the renderer already owns this node (so it has to be rebuilt, not added). */
     public boolean isSableNodeKnown(final long pos) {
         return this.nodeManager.isTopLevelKnown(pos);

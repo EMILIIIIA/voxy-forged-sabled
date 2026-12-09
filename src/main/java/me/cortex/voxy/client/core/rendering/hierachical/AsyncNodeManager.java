@@ -662,6 +662,11 @@ public class AsyncNodeManager {
     // node that already exists (insertTopLevelNode logs an error for those).
     private final it.unimi.dsi.fastutil.longs.LongOpenHashSet knownTopLevels = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
 
+    /** Which update types the router is currently watching for this section (0 = not watched). */
+    public int watchState(final long pos) {
+        return this.router.get(pos);
+    }
+
     /** True when this node was already added (and not removed since). Render thread only. */
     public boolean isTopLevelKnown(final long section) {
         final long stamp = this.tlnLock.readLock();

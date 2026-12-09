@@ -81,6 +81,8 @@ final class SableBaker {
     private static final java.util.Queue<Long> PENDING_NODES = new java.util.concurrent.ConcurrentLinkedQueue<>();
     /** Nodes removed this frame, re-added on the next one (remove+add in one frame cancels out). */
     private static final java.util.Queue<Long> NEXT_FRAME_ADDS = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    /** Per-ghost summary of how many of its sections Voxy actually watches (filled on the render thread). */
+    private static final Map<UUID, String> WATCH_SUMMARY = new java.util.concurrent.ConcurrentHashMap<>();
     private static long bakeMaxNanos;
     private static int bakeCount;
 
@@ -1174,6 +1176,20 @@ final class SableBaker {
                 vrs.ensureSableNode(key);
             }
         }
+        for (final Tracked tracked : TRACKED.values()) {
+            if (tracked.cachedBake == null) {
+                continue;
+            }
+            int watched = 0;
+            int total = 0;
+            for (final Long section : tracked.cachedBake.cellsBySection().keySet()) {
+                total++;
+                if (vrs.sableWatchState(section) != 0) {
+                    watched++;
+                }
+            }
+            WATCH_SUMMARY.put(tracked.id, watched + "/" + total + " sections watched");
+        }
     }
 
     /**
@@ -1257,6 +1273,22 @@ final class SableBaker {
         requestNodes(tracked);
         out.add("blob: " + count + " cells at " + cx0 + " " + cy0 + " " + cz0
                 + " (sections start " + cx + " " + cy + " " + cz + ")");
+        return out;
+    }
+
+    /** Diagnostics: per-ghost router watch state, i.e. whether Voxy would react to its sections. */
+    static java.util.List<String> why() {
+        final java.util.List<String> out = new java.util.ArrayList<>();
+        if (TRACKED.isEmpty()) {
+            out.add("why: no ghosts tracked");
+            return out;
+        }
+        for (final Tracked tracked : TRACKED.values()) {
+            out.add(tracked.id + (tracked.present ? " [tracked]" : " [ghost]") + ": "
+                    + WATCH_SUMMARY.getOrDefault(tracked.id, "not sampled yet (wait a frame)")
+                    + ", baked=" + tracked.baked
+                    + ", sections=" + (tracked.cachedBake == null ? 0 : tracked.cachedBake.cellsBySection().size()));
+        }
         return out;
     }
 

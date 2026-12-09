@@ -41,7 +41,19 @@ public final class SableBridge {
         return present;
     }
 
-    /** Debug: writes the blob at the first ghost's position, to separate data from location. */
+    /** Diagnostics: whether Voxy watches the ghosts' sections. */
+    public static java.util.List<String> why() {
+        if (!isPresent() || disabledAfterFailure || !VoxyConfig.CONFIG.sableCompat) {
+            return java.util.List.of("why: Sable bridge is not active");
+        }
+        try {
+            return SableBaker.why();
+        } catch (final Throwable t) {
+            return java.util.List.of("why failed: " + t);
+        }
+    }
+
+    /** Debug: writes the blob at the first ghost''s position, to separate data from location. */
     public static java.util.List<String> testBlobAtGhost() {
         if (!isPresent() || disabledAfterFailure || !VoxyConfig.CONFIG.sableCompat) {
             return java.util.List.of("blobhere: Sable bridge is not active");
