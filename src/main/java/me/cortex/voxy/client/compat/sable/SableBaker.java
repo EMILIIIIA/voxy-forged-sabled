@@ -1065,18 +1065,27 @@ final class SableBaker {
         if (tracked == null || tracked.sableDrawing) {
             return false;
         }
+        final Minecraft minecraft = Minecraft.getInstance();
+        final double[] pose = tracked.cachedPose;
+        if (pose == null || minecraft.player == null) {
+            return false;
+        }
+        final double dx = pose[0] - minecraft.player.getX();
+        final double dy = pose[1] - minecraft.player.getY();
+        final double dz = pose[2] - minecraft.player.getZ();
+        final double distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        // The hull only exists for the band between "Sable stopped drawing" and "Voxy starts
+        // drawing" (the vanilla render distance). Outside the band one of the two owns the ship:
+        // inside, Sable draws the real thing; beyond, Voxy draws the LOD ghost.
+        final double lodStart = Math.max(32.0, minecraft.options.getEffectiveRenderDistance() * 16.0 - 8.0);
+        if (distance >= lodStart) {
+            return false;
+        }
         // Guard against a stale "Sable is not drawing" flag on the way back: Sable resumes drawing
         // around the distance at which it stopped, so once the player is clearly inside that distance
         // the hull must be gone even if the visible-section count has not caught up yet.
-        final Minecraft minecraft = Minecraft.getInstance();
-        final double[] pose = tracked.cachedPose;
-        if (tracked.sableCutoff > 0 && pose != null && minecraft.player != null) {
-            final double dx = pose[0] - minecraft.player.getX();
-            final double dy = pose[1] - minecraft.player.getY();
-            final double dz = pose[2] - minecraft.player.getZ();
-            if (Math.sqrt(dx * dx + dy * dy + dz * dz) < tracked.sableCutoff - 12.0) {
-                return false;
-            }
+        if (tracked.sableCutoff > 0 && distance < tracked.sableCutoff - 12.0) {
+            return false;
         }
         return true;
     }
