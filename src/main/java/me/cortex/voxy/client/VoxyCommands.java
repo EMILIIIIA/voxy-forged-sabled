@@ -98,6 +98,7 @@ public class VoxyCommands {
                         .then(Commands.literal("probe").executes(VoxyCommands::sableProbe))
                         .then(Commands.literal("blob").executes(VoxyCommands::sableBlob))
                         .then(Commands.literal("blobhere").executes(VoxyCommands::sableBlobHere))
+                        .then(Commands.literal("blobside").executes(VoxyCommands::sableBlobSide))
                         .then(Commands.literal("why").executes(VoxyCommands::sableWhy))
                         .then(Commands.literal("rebuild").executes(VoxyCommands::sableRebuild))
                         .then(Commands.literal("debug").executes(VoxyCommands::sableDebug)))
@@ -189,6 +190,13 @@ public class VoxyCommands {
 
     private static int sableWhy(CommandContext<CommandSourceStack> ctx) {
         for (var line : me.cortex.voxy.client.compat.sable.SableBridge.why()) {
+            ctx.getSource().sendSuccess(() -> Component.literal(line), false);
+        }
+        return 0;
+    }
+
+    private static int sableBlobSide(CommandContext<CommandSourceStack> ctx) {
+        for (var line : me.cortex.voxy.client.compat.sable.SableBridge.testBlobSide()) {
             ctx.getSource().sendSuccess(() -> Component.literal(line), false);
         }
         return 0;

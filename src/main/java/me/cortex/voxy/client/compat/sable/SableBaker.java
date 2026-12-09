@@ -1296,6 +1296,19 @@ final class SableBaker {
     }
 
     /** Debug: same blob, but at the location of the first ghost (to separate data from location). */
+    /** Debug: blob 10 blocks beside the first ghost, at the same height (does that Y band render?). */
+    static java.util.List<String> testBlobSide() {
+        for (final Tracked tracked : TRACKED.values()) {
+            if (tracked.cachedPose == null) {
+                continue;
+            }
+            final double[] pose = tracked.cachedPose;
+            return testBlobAt(8, (int) Math.floor(pose[0]) + 10, (int) Math.floor(pose[1]) + 1,
+                    (int) Math.floor(pose[2]));
+        }
+        return java.util.List.of("blobside: no ghost");
+    }
+
     static java.util.List<String> testBlobAtGhost() {
         for (final Tracked tracked : TRACKED.values()) {
             if (tracked.cachedPose == null) {
