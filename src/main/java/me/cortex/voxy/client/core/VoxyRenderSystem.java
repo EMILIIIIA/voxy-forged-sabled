@@ -521,6 +521,11 @@ public class VoxyRenderSystem {
         this.nodeManager.forceChildChange(section);
     }
 
+    /** Child-existence changes the node tree could not place (its position was unknown to it). */
+    public long sableMissedChildChanges() {
+        return this.nodeManager.missedChildChanges();
+    }
+
     /** Router watch state for a section: 0 means Voxy ignores block updates for it. */
     public int sableWatchState(final long pos) {
         return this.nodeManager.watchState(pos);

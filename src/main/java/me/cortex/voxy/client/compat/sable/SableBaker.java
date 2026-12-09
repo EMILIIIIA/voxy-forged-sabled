@@ -1308,6 +1308,8 @@ final class SableBaker {
     /** Diagnostics: per-ghost router watch state, i.e. whether Voxy would react to its sections. */
     static java.util.List<String> why() {
         final java.util.List<String> out = new java.util.ArrayList<>();
+        final var vrs = me.cortex.voxy.client.core.IGetVoxyRenderSystem.getNullable();
+        out.add("missed child changes: " + (vrs == null ? "no renderer" : vrs.sableMissedChildChanges()));
         if (TRACKED.isEmpty()) {
             out.add("why: no ghosts tracked");
             return out;

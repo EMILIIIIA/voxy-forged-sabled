@@ -30,6 +30,8 @@ import static me.cortex.voxy.common.world.WorldEngine.UPDATE_TYPE_BLOCK_BIT;
 
 
 public class NodeManager {
+    /** Child-existence changes that arrived for a position the node tree does not know. */
+    public static final java.util.concurrent.atomic.AtomicLong MISSED_CHILD_CHANGES = new java.util.concurrent.atomic.AtomicLong();
     private static final boolean VERIFY_NODE_MANAGER_OPERATIONS = true;//VoxyCommon.isVerificationFlagOn("nodeManager");
     //Assumptions:
     // all nodes have children (i.e. all nodes have at least one child existence bit set at all times)
@@ -301,7 +303,9 @@ public class NodeManager {
     public void processChildChange(long pos, byte childExistence) {
         int nodeId = this.activeSectionMap.get(pos);
         if (nodeId == -1) {
-            Logger.warn("Got child change for pos " + WorldEngine.pprintPos(pos) + " but it was not in active map, ignoring!");
+            if (MISSED_CHILD_CHANGES.getAndIncrement() < 5) {
+                Logger.warn("Got child change for pos " + WorldEngine.pprintPos(pos) + " but it was not in active map, ignoring!");
+            }
             return;
         }
 

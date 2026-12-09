@@ -672,6 +672,11 @@ public class AsyncNodeManager {
     }
 
     /** Which update types the router is currently watching for this section (0 = not watched). */
+    /** How many child-existence changes arrived for positions the node tree does not know. */
+    public long missedChildChanges() {
+        return NodeManager.MISSED_CHILD_CHANGES.get();
+    }
+
     public int watchState(final long pos) {
         return this.router.get(pos);
     }
