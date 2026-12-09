@@ -278,6 +278,7 @@ final class SableBaker {
             tracked.goneTicks += interval;
             if (tracked.goneTicks >= graceTicks) {
                 SableGhostRegistry.of(engine).dropShip(tracked.id);
+                SableGhostRenderer.drop(tracked.id);
                 iterator.remove();
                 Logger.info("[Voxy] Sable LOD: ghost " + tracked.id + " is gone from where it was left ("
                         + (int) Math.sqrt(distanceSq) + " blocks away, chunk loaded, no Sable structure for "
@@ -332,6 +333,7 @@ final class SableBaker {
         if (distance < dropDistance * dropDistance) {
             if (tracked.baked) {
                 SableGhostRegistry.of(engine).dropShip(id);
+                SableGhostRenderer.drop(id);
                 tracked.baked = false;
             }
             return didWork;
@@ -350,6 +352,7 @@ final class SableBaker {
             return;
         }
         SableGhostRegistry.of(engine).setShipBlocks(tracked.id, tracked.cachedBake, tracked.cachedPose, tracked.present);
+        SableGhostRenderer.build(tracked.id, tracked.cachedBake.cellsBySection(), engine.getMapper());
         tracked.flushedVersion = tracked.cacheVersion;
         tracked.baked = true;
         tracked.pose = tracked.cachedPose;
@@ -1021,6 +1024,7 @@ final class SableBaker {
             tracked.baked = false;
             tracked.flushedVersion = tracked.cacheVersion;
         }
+        SableGhostRenderer.clear();
         return sections;
     }
 
@@ -1254,6 +1258,7 @@ final class SableBaker {
                 }
                 final SableGhostRegistry.ShipBake bake = new SableGhostRegistry.ShipBake(cellsBySection, count);
                 SableGhostRegistry.of(engine).setShipBlocks(id, bake, pose, false);
+                SableGhostRenderer.build(id, bake.cellsBySection(), engine.getMapper());
                 final Tracked tracked = TRACKED.computeIfAbsent(id, Tracked::new);
                 tracked.cachedBake = bake;
                 tracked.cachedPose = pose;
@@ -1273,6 +1278,7 @@ final class SableBaker {
     }
 
     static void onLevelUnload() {
+        SableGhostRenderer.clear();
         persistGhosts();
         SableServerRange.restore();
         TRACKED.clear();

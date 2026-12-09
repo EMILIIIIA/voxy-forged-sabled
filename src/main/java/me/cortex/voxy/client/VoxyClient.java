@@ -102,5 +102,7 @@ public class VoxyClient {
         final net.minecraft.world.phys.Vec3 cam = event.getCamera().getPosition();
         me.cortex.voxy.client.compat.sable.SableGhostDebug.render(event.getPoseStack(),
                 minecraft.renderBuffers().bufferSource(), cam.x, cam.y, cam.z, 0.0f);
+        me.cortex.voxy.client.compat.sable.SableGhostRenderer.render(event.getPoseStack(),
+                minecraft.renderBuffers().bufferSource(), cam.x, cam.y, cam.z);
     }
 }

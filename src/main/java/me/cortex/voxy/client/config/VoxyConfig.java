@@ -152,6 +152,9 @@ public class VoxyConfig {
     // Diagnostic: draw a wireframe box around every captured ghost (red = gone ghost, blue = still
     // tracked). Proves whether a missing ship is missing from the data or only from the LOD render.
     public boolean sableGhostDebugBoxes = true;
+    // Draw the ghost hulls directly instead of relying on Voxy's LOD section renderer (which, in
+    // testing, kept the captured cells in its store but did not draw some of them).
+    public boolean sableGhostHull = true;
 
     private static VoxyConfig loadOrCreate() {
         if (VoxyCommon.isAvailable()) {
