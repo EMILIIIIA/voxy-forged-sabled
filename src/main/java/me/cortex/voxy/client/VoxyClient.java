@@ -104,5 +104,8 @@ public class VoxyClient {
                 minecraft.renderBuffers().bufferSource(), cam.x, cam.y, cam.z, 0.0f);
         me.cortex.voxy.client.compat.sable.SableGhostRenderer.render(event.getPoseStack(),
                 minecraft.renderBuffers().bufferSource(), cam.x, cam.y, cam.z);
+        // Ghosts written this tick must exist in Voxy's node tree right now, not when the player
+        // happens to fly far enough for the node ring to reach them.
+        me.cortex.voxy.client.compat.sable.SableBridge.drainNodeRequests();
     }
 }

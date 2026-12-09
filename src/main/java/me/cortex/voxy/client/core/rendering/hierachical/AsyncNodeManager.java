@@ -658,6 +658,30 @@ public class AsyncNodeManager {
         this.addWork();
     }
 
+    // Mirror of the top-level nodes this manager was asked about, so callers can avoid re-adding a
+    // node that already exists (insertTopLevelNode logs an error for those).
+    private final it.unimi.dsi.fastutil.longs.LongOpenHashSet knownTopLevels = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
+
+    /** True when this node was already added (and not removed since). Render thread only. */
+    public boolean isTopLevelKnown(final long section) {
+        final long stamp = this.tlnLock.readLock();
+        try {
+            return this.knownTopLevels.contains(section);
+        } finally {
+            this.tlnLock.unlockRead(stamp);
+        }
+    }
+
+    /**
+     * Adds a top-level node unless it is already known, so a freshly written section can be rendered
+     * straight away instead of waiting for the player to move far enough for the ring to reach it.
+     */
+    public void ensureTopLevel(final long section) {
+        if (!this.isTopLevelKnown(section)) {
+            this.addTopLevel(section);
+        }
+    }
+
     public void addTopLevel(long section) {//Only called from render thread
         if (!this.running) throw new IllegalStateException("Not running");
         long stamp = this.tlnLock.writeLock();
@@ -672,6 +696,7 @@ public class AsyncNodeManager {
                 LockSupport.unpark(this.thread);
             }
         }
+        this.knownTopLevels.add(section);
         this.tlnLock.unlockWrite(stamp);
     }
 
@@ -689,6 +714,7 @@ public class AsyncNodeManager {
                 LockSupport.unpark(this.thread);
             }
         }
+        this.knownTopLevels.remove(section);
         this.tlnLock.unlockWrite(stamp);
     }
 

@@ -507,6 +507,15 @@ public class VoxyRenderSystem {
         return this.nodeManager.hasWork() || this.renderGen.getTaskCount()!=0 || !this.modelService.areQueuesEmpty();
     }
 
+    /**
+     * Makes sure the renderer owns the top-level node at this position, so a section written after the
+     * node was built (a Sable ghost, for instance) is drawn immediately instead of waiting for the
+     * player to move far enough for the node ring to reach it. Render thread only.
+     */
+    public void ensureSableNode(final long pos) {
+        this.nodeManager.ensureTopLevel(pos);
+    }
+
     public void setRenderDistance(int renderDistance) {
         this.renderDistanceTracker.setRenderDistance(renderDistance);
     }

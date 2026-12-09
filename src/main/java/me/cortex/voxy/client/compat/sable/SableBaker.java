@@ -77,6 +77,8 @@ final class SableBaker {
     private static String loadedWorldId;
     private static long lastPersistTick = -1_000_000L;
     private static long bakeNanos;
+    /** Top-level node keys that must exist in the renderer for a freshly written ghost. */
+    private static final java.util.Queue<Long> PENDING_NODES = new java.util.concurrent.ConcurrentLinkedQueue<>();
     private static long bakeMaxNanos;
     private static int bakeCount;
 
@@ -438,6 +440,7 @@ final class SableBaker {
         }
         SableGhostRegistry.of(engine).setShipBlocks(tracked.id, bake, pose, tracked.present);
         SableGhostRenderer.build(tracked.id, bake.cellsBySection(), engine.getMapper());
+        requestNodes(tracked);
         if (tracked.maxBX >= tracked.minBX && pose != null) {
             final double cx = (tracked.minBX + tracked.maxBX) * 0.5;
             final double cz = (tracked.minBZ + tracked.maxBZ) * 0.5;
@@ -1121,6 +1124,35 @@ final class SableBaker {
     }
 
     /** Write-path probe: how many of each structure's cells are really in Voxy's store right now. */
+    /** Asks the renderer to own every top-level node the ghost touches (render thread drains these). */
+    private static void requestNodes(final Tracked tracked) {
+        if (tracked.maxBX < tracked.minBX) {
+            return;
+        }
+        for (int x = tracked.minBX >> 9; x <= tracked.maxBX >> 9; x++) {
+            for (int y = tracked.minBY >> 9; y <= tracked.maxBY >> 9; y++) {
+                for (int z = tracked.minBZ >> 9; z <= tracked.maxBZ >> 9; z++) {
+                    PENDING_NODES.add(me.cortex.voxy.common.world.WorldEngine.getWorldSectionId(4, x, y, z));
+                }
+            }
+        }
+    }
+
+    /** Render thread: forwards the pending node requests to Voxy. */
+    static void drainNodeRequests() {
+        if (PENDING_NODES.isEmpty()) {
+            return;
+        }
+        final var vrs = me.cortex.voxy.client.core.IGetVoxyRenderSystem.getNullable();
+        if (vrs == null) {
+            return;
+        }
+        Long key;
+        while ((key = PENDING_NODES.poll()) != null) {
+            vrs.ensureSableNode(key);
+        }
+    }
+
     static void appendStatus(final List<String> out) {
         out.add("bakes: " + bakeCount + ", avg " + String.format(java.util.Locale.ROOT, "%.2f", bakeCount == 0 ? 0.0 : bakeNanos / 1.0e6 / bakeCount)
                 + " ms, max " + String.format(java.util.Locale.ROOT, "%.2f", bakeMaxNanos / 1.0e6) + " ms");

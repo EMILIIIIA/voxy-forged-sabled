@@ -41,6 +41,22 @@ public final class SableBridge {
         return present;
     }
 
+    /** Render thread: hands Voxy the node keys of ghosts written since the last frame. */
+    public static void drainNodeRequests() {
+        if (!isPresent() || disabledAfterFailure || !VoxyConfig.CONFIG.sableCompat) {
+            return;
+        }
+        try {
+            SableBaker.drainNodeRequests();
+        } catch (final Throwable t) {
+            if (!failureLogged) {
+                failureLogged = true;
+                Logger.error("[Voxy] Sable LOD: node request failed, bridge disabled", t);
+            }
+            disabledAfterFailure = true;
+        }
+    }
+
     public static void tick(final Minecraft minecraft) {
         if (!isPresent() || disabledAfterFailure || !VoxyConfig.CONFIG.sableCompat) {
             return;
