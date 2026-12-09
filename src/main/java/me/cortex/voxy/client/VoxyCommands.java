@@ -96,6 +96,7 @@ public class VoxyCommands {
                         .then(Commands.literal("bake").executes(VoxyCommands::sableBakeNow))
                         .then(Commands.literal("save").executes(VoxyCommands::sableSave))
                         .then(Commands.literal("probe").executes(VoxyCommands::sableProbe))
+                        .then(Commands.literal("blob").executes(VoxyCommands::sableBlob))
                         .then(Commands.literal("debug").executes(VoxyCommands::sableDebug)))
                 .then(imports);
     }
@@ -176,6 +177,13 @@ public class VoxyCommands {
         }
         return 0;
     }
+    private static int sableBlob(CommandContext<CommandSourceStack> ctx) {
+        for (var line : me.cortex.voxy.client.compat.sable.SableBridge.testBlob()) {
+            ctx.getSource().sendSuccess(() -> Component.literal(line), false);
+        }
+        return 0;
+    }
+
     private static int sableDebug(CommandContext<CommandSourceStack> ctx) {
         for (var line : me.cortex.voxy.client.compat.sable.SableBridge.debug()) {
             ctx.getSource().sendSuccess(() -> Component.literal(line), false);

@@ -41,6 +41,18 @@ public final class SableBridge {
         return present;
     }
 
+    /** Debug: writes a 16^3 gold block through the ghost path ~96 blocks ahead. */
+    public static java.util.List<String> testBlob() {
+        if (!isPresent() || disabledAfterFailure || !VoxyConfig.CONFIG.sableCompat) {
+            return java.util.List.of("blob: Sable bridge is not active");
+        }
+        try {
+            return SableBaker.testBlob();
+        } catch (final Throwable t) {
+            return java.util.List.of("blob failed: " + t);
+        }
+    }
+
     /** Render thread: hands Voxy the node keys of ghosts written since the last frame. */
     public static void drainNodeRequests() {
         if (!isPresent() || disabledAfterFailure || !VoxyConfig.CONFIG.sableCompat) {
