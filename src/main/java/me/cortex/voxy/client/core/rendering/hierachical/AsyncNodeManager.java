@@ -645,6 +645,11 @@ public class AsyncNodeManager {
     }
 
     private void submitGeometryResult(BuiltSection geometry) {
+        if (me.cortex.voxy.common.compat.sable.SableGhostRegistry.INTERESTING.contains(geometry.position)) {
+            me.cortex.voxy.common.Logger.info("[Voxy] Sable ghost geometry result: "
+                    + me.cortex.voxy.common.world.WorldEngine.pprintPos(geometry.position)
+                    + " empty=" + geometry.isEmpty());
+        }
         if (!this.running) {
             geometry.free();
             return;

@@ -129,6 +129,12 @@ public class RenderGenerationService {
     //TODO: add a generated render data cache
     private void processJob(RenderDataFactory factory, IntOpenHashSet seenMissedIds) {
         BuildTask task = this.taskQueue.poll();
+        final boolean sableInteresting =
+                me.cortex.voxy.common.compat.sable.SableGhostRegistry.INTERESTING.contains(task.position);
+        if (sableInteresting) {
+            me.cortex.voxy.common.Logger.info("[Voxy] Sable ghost bake start: "
+                    + me.cortex.voxy.common.world.WorldEngine.pprintPos(task.position));
+        }
         this.taskQueueCount.decrementAndGet();
 
         //long time = BuiltSection.getTime();
@@ -153,6 +159,11 @@ public class RenderGenerationService {
         }
 
         if (section == null) {
+            if (me.cortex.voxy.common.compat.sable.SableGhostRegistry.INTERESTING.contains(task.position)) {
+                me.cortex.voxy.common.Logger.warn("[Voxy] Sable ghost bake: "
+                        + me.cortex.voxy.common.world.WorldEngine.pprintPos(task.position)
+                        + " has no WorldSection (acquireIfExists returned null)");
+            }
             if (this.resultConsumer != null) {
                 this.resultConsumer.accept(BuiltSection.empty(task.position));
             }
@@ -177,6 +188,11 @@ public class RenderGenerationService {
                         + " nonAir=" + nonAir + " emptyMesh=" + mesh.isEmpty());
             }
         } catch (IdNotYetComputedException e) {
+            if (me.cortex.voxy.common.compat.sable.SableGhostRegistry.INTERESTING.contains(task.position)) {
+                me.cortex.voxy.common.Logger.warn("[Voxy] Sable ghost bake: "
+                        + me.cortex.voxy.common.world.WorldEngine.pprintPos(task.position)
+                        + " needs a model that is not baked yet, id=" + e.id + " blockId=" + e.isIdBlockId);
+            }
             {
                 long stamp = this.taskMapLock.writeLock();
                 BuildTask other = this.taskMap.putIfAbsent(task.position, task);
