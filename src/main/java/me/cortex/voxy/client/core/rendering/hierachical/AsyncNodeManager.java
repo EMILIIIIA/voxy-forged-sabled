@@ -71,6 +71,8 @@ public class AsyncNodeManager {
     private final GeometryCache geometryCache = new GeometryCache(1L<<32);
 
     private final AtomicInteger workCounter = new AtomicInteger();
+    /** Positions whose node chain should be dumped by the worker thread (diagnostics). */
+    private final java.util.Queue<Long> chainDumpQueue = new java.util.concurrent.ConcurrentLinkedQueue<>();
 
     @SuppressWarnings("FieldMayBeFinal")
     private volatile SyncResults results = null, resultCache1 = new SyncResults(), resultCache2 = new SyncResults();
@@ -680,6 +682,12 @@ public class AsyncNodeManager {
     /** How many child-existence changes arrived for positions the node tree does not know. */
     public long missedChildChanges() {
         return NodeManager.MISSED_CHILD_CHANGES.get();
+    }
+
+    /** Asks the worker to dump the node chain leading to this level-0 section. */
+    public void dumpChain(final long lvl0Pos) {
+        this.chainDumpQueue.add(lvl0Pos);
+        this.addWork();
     }
 
     public int watchState(final long pos) {

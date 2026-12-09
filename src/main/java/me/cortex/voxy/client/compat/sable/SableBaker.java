@@ -1377,6 +1377,25 @@ final class SableBaker {
 
     /** Diagnostics: per-ghost router watch state, i.e. whether Voxy would react to its sections. */
     /** Forces a rebuild of every node a ghost touches (remove now, add next frame). */
+    /** Queues a node-chain dump for every level-0 section a ghost touches. */
+    static java.util.List<String> dumpChains() {
+        final java.util.List<String> out = new java.util.ArrayList<>();
+        final var vrs = me.cortex.voxy.client.core.IGetVoxyRenderSystem.getNullable();
+        if (vrs == null) {
+            out.add("chain: no renderer");
+            return out;
+        }
+        int n = 0;
+        for (final Tracked tracked : TRACKED.values()) {
+            for (final Long l0 : lvl0Keys(tracked)) {
+                vrs.dumpSableChain(l0);
+                n++;
+            }
+        }
+        out.add("chain: " + n + " section(s) queued, see the log");
+        return out;
+    }
+
     static java.util.List<String> rebuildGhostNodes() {
         final java.util.List<String> out = new java.util.ArrayList<>();
         int nodes = 0;

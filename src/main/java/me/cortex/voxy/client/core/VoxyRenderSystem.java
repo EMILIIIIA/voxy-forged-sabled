@@ -551,6 +551,11 @@ public class VoxyRenderSystem {
         return this.nodeManager.watchState(pos);
     }
 
+    /** Worker thread: dumps the node chain from the top-level node down to this level-0 section. */
+    public void dumpSableChain(final long lvl0Pos) {
+        this.nodeManager.dumpChain(lvl0Pos);
+    }
+
     /** True when the renderer already owns this node (so it has to be rebuilt, not added). */
     public boolean isSableNodeKnown(final long pos) {
         return this.nodeManager.isTopLevelKnown(pos);

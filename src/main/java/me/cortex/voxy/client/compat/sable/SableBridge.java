@@ -41,6 +41,18 @@ public final class SableBridge {
         return present;
     }
 
+    /** Queues a node-chain dump for every ghost section (diagnostics). */
+    public static java.util.List<String> dumpChains() {
+        if (!isPresent() || disabledAfterFailure || !VoxyConfig.CONFIG.sableCompat) {
+            return java.util.List.of("chain: Sable bridge is not active");
+        }
+        try {
+            return SableBaker.dumpChains();
+        } catch (final Throwable t) {
+            return java.util.List.of("chain failed: " + t);
+        }
+    }
+
     /** Forces a rebuild of the nodes the ghosts live in. */
     public static java.util.List<String> rebuildGhostNodes() {
         if (!isPresent() || disabledAfterFailure || !VoxyConfig.CONFIG.sableCompat) {

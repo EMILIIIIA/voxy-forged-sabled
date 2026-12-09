@@ -59,6 +59,33 @@ public class NodeManager {
 
 
 
+    /** Worker-thread diagnostic: walks the node chain from the top-level node down to a level-0 section. */
+    public void dumpChain(long lvl0Pos) {
+        if (this.activeSectionMap.get(lvl0Pos) == -1) {
+            Logger.info("[Voxy] Sable chain: " + WorldEngine.pprintPos(lvl0Pos)
+                    + " is NOT in the node tree at level 0");
+        }
+        final int x = WorldEngine.getX(lvl0Pos);
+        final int y = WorldEngine.getY(lvl0Pos);
+        final int z = WorldEngine.getZ(lvl0Pos);
+        for (int lvl = WorldEngine.MAX_LOD_LAYER; lvl >= 0; lvl--) {
+            final long pos = WorldEngine.getWorldSectionId(lvl, x >> lvl, y >> lvl, z >> lvl);
+            final int nodeId = this.activeSectionMap.get(pos);
+            if (nodeId == -1) {
+                Logger.info("[Voxy] Sable chain: " + WorldEngine.pprintPos(pos) + " MISSING node");
+                continue;
+            }
+            final int type = nodeId & NODE_TYPE_MSK;
+            final String kind = type == NODE_TYPE_REQUEST ? "request"
+                    : type == NODE_TYPE_INNER ? "inner" : "leaf";
+            final int id = nodeId & NODE_ID_MSK;
+            final String extra = type == NODE_TYPE_REQUEST ? ""
+                    : " children=0x" + Integer.toHexString(this.nodeData.getNodeChildExistence(id) & 0xFF)
+                    + " geometry=" + this.nodeData.getNodeGeometry(id);
+            Logger.info("[Voxy] Sable chain: " + WorldEngine.pprintPos(pos) + " " + kind + extra);
+        }
+    }
+
 
 
     //Alot of the rules for this datastructure have changed as it has evolved and finished
