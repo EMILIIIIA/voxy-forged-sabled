@@ -1175,29 +1175,27 @@ final class SableBaker {
             WATCH_SUMMARY.put(tracked.id, watched + "/" + total + " sections watched");
         }
         // Sections whose events the router drops (never watched because they were empty when the
-        // node was built) still have to reach the node tree: push the change in directly for every
-        // ghost, once per second.
+        // node was built) still have to reach the node tree. Push the change at the TOP-LEVEL node
+        // only: NodeManager then works its way down on its own, reading each child's own mask from
+        // the engine - which is exactly what happens for a block written into a fresh section.
         final long now = Minecraft.getInstance().level == null ? 0 : Minecraft.getInstance().level.getGameTime();
         for (final Tracked tracked : TRACKED.values()) {
             if (tracked.cachedBake == null || !tracked.baked || now - tracked.lastForcedChildTick < 20) {
                 continue;
             }
             tracked.lastForcedChildTick = now;
-            for (final Long sectionKey : tracked.cachedBake.cellsBySection().keySet()) {
-                for (int lvl = 1; lvl <= me.cortex.voxy.common.world.WorldEngine.MAX_LOD_LAYER; lvl++) {
-                    final int sx = sign21((int) (sectionKey & 0x1FFFFF));
-                    final int sy = sign21((int) ((sectionKey >> 42) & 0x1FFFFF));
-                    final int sz = sign21((int) ((sectionKey >> 21) & 0x1FFFFF));
-                    try {
-                        // Level n sections cover 32<<n blocks, and these keys are 16-block sectors:
-                        // the ancestor coordinate is sector >> (n + 1), not >> n.
-                        final var section = engine.acquire(lvl, sx >> (lvl + 1), sy >> (lvl + 1), sz >> (lvl + 1));
+            for (int x = tracked.minBX >> 9; x <= tracked.maxBX >> 9; x++) {
+                for (int y = tracked.minBY >> 9; y <= tracked.maxBY >> 9; y++) {
+                    for (int z = tracked.minBZ >> 9; z <= tracked.maxBZ >> 9; z++) {
                         try {
-                            vrs.forceSableChildChange(section);
-                        } finally {
-                            section.release();
+                            final var node = engine.acquire(me.cortex.voxy.common.world.WorldEngine.MAX_LOD_LAYER, x, y, z);
+                            try {
+                                vrs.forceSableChildChange(node);
+                            } finally {
+                                node.release();
+                            }
+                        } catch (final Throwable ignored) {
                         }
-                    } catch (final Throwable ignored) {
                     }
                 }
             }
