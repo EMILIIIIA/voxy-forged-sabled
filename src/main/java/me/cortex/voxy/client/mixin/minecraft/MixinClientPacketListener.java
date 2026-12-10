@@ -1,10 +1,15 @@
 package me.cortex.voxy.client.mixin.minecraft;
 
+import me.cortex.voxy.client.ICheekyClientChunkCache;
 import me.cortex.voxy.client.VoxyClientInstance;
 import me.cortex.voxy.client.config.VoxyConfig;
+import me.cortex.voxy.common.compat.BlockEntityLodOverrides;
 import me.cortex.voxy.common.world.service.VoxelIngestService;
 import me.cortex.voxy.commonImpl.VoxyCommon;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientPacketListener;
+import net.minecraft.core.SectionPos;
+import net.minecraft.network.protocol.game.ClientboundBlockEntityDataPacket;
 import net.minecraft.network.protocol.game.ClientboundLoginPacket;
 import net.minecraft.world.level.chunk.LevelChunk;
 import org.spongepowered.asm.mixin.Mixin;
@@ -24,6 +29,20 @@ public class MixinClientPacketListener {
                 }
                 VoxyCommon.createInstance();
             }
+        }
+    }
+
+    @Inject(method = "handleBlockEntityData", at = @At("TAIL"))
+    private void voxy$refreshCopycatMaterial(ClientboundBlockEntityDataPacket packet, CallbackInfo ci) {
+        var level = Minecraft.getInstance().level;
+        if (level == null || !VoxyConfig.CONFIG.ingestEnabled) return;
+        var pos = packet.getPos();
+        // Read only the regular client chunk ring. Sable plot chunks use the ghost snapshot path.
+        var chunks = (ICheekyClientChunkCache) level.getChunkSource();
+        var chunk = chunks.voxy$cheekyGetChunk(SectionPos.blockToSectionCoord(pos.getX()),
+                SectionPos.blockToSectionCoord(pos.getZ()));
+        if (chunk != null && BlockEntityLodOverrides.isCopycat(chunk.getBlockEntities().get(pos))) {
+            VoxelIngestService.refreshCopycatSection(chunk, SectionPos.blockToSectionCoord(pos.getY()));
         }
     }
 

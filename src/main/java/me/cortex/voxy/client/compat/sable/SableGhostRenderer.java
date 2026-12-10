@@ -46,6 +46,7 @@ public final class SableGhostRenderer {
 
     /** (Re)meshes one ghost. Called when its cells are written, on the client thread. */
     static void build(final UUID id, final Map<Long, Long2LongOpenHashMap> cellsBySection, final Mapper mapper) {
+        if (!VoxyConfig.CONFIG.sableGhostHull) return;
         try {
             final LongOpenHashSet occupied = new LongOpenHashSet();
             for (final Map.Entry<Long, Long2LongOpenHashMap> section : cellsBySection.entrySet()) {
@@ -63,7 +64,7 @@ public final class SableGhostRenderer {
                 return;
             }
 
-            final float[] quads = new float[occupied.size() * 4 * QUAD_STRIDE];
+            final float[] quads = new float[occupied.size() * 6 * QUAD_STRIDE];
             int at = 0;
             for (final long key : occupied) {
                 final int x = unpackX(key);

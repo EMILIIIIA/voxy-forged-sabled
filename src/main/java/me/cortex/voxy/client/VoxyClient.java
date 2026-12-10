@@ -88,7 +88,7 @@ public class VoxyClient {
     public static boolean disableSodiumChunkRender() {
         return false;// getOcclusionDebugState() != 0;
     }
-    /** Diagnostic ghost boxes (red = gone, blue = still tracked) so 'not drawn' and 'not there' differ. */
+    /** Samples attachment transforms at render time and draws the optional hull fallback. */
     @SubscribeEvent
     public static void onRenderLevelStage(final net.neoforged.neoforge.client.event.RenderLevelStageEvent event) {
         if (event.getStage() != net.neoforged.neoforge.client.event.RenderLevelStageEvent.Stage.AFTER_TRANSLUCENT_BLOCKS
@@ -99,9 +99,11 @@ public class VoxyClient {
         if (minecraft.level == null) {
             return;
         }
+        if (!me.cortex.voxy.client.core.util.IrisUtil.irisShadowActive()) {
+            me.cortex.voxy.client.compat.sable.SableBridge.sampleAttachmentFrame(
+                    event.getPartialTick().getGameTimeDeltaPartialTick(false));
+        }
         final net.minecraft.world.phys.Vec3 cam = event.getCamera().getPosition();
-        me.cortex.voxy.client.compat.sable.SableGhostDebug.render(event.getPoseStack(),
-                minecraft.renderBuffers().bufferSource(), cam.x, cam.y, cam.z, 0.0f);
         me.cortex.voxy.client.compat.sable.SableGhostRenderer.render(event.getPoseStack(),
                 minecraft.renderBuffers().bufferSource(), cam.x, cam.y, cam.z);
     }

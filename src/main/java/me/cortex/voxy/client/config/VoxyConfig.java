@@ -148,16 +148,8 @@ public class VoxyConfig {
     // Renamed from sableGhostProvenGone* so older config files fall back to "off" instead of
     // keeping an aggressive value: pruning must be opted into.
     public int sableGhostPruneTicks = 0;
-    // Diagnostic: draw a wireframe box around every captured ghost (red = gone ghost, blue = still
-    // tracked). Proves whether a missing ship is missing from the data or only from the LOD render.
-    public boolean sableGhostDebugBoxes = true;
-    // Draw the ghost hulls directly instead of relying on Voxy's LOD section renderer (which, in
-    // testing, kept the captured cells in its store but did not draw some of them).
-    // Fallback display: when Sable stops drawing a structure but Voxy has not taken over yet (Sable
-    // culls earlier than the vanilla/LOD boundary, and per structure), the bridge can draw its own
-    // flat-coloured hull to fill that band. Off by default - the ghost is then shown by Voxy only,
-    // which means the few-block band between "Sable stopped drawing" and "Voxy starts" stays empty.
-    public boolean sableGhostHull = true;
+    // Optional flat-colour fallback. The default uses Voxy for the whole LOD handoff.
+    public boolean sableGhostHull = false;
     private static VoxyConfig loadOrCreate() {
         if (VoxyCommon.isAvailable()) {
             var path = getConfigPath();
@@ -236,7 +228,6 @@ public class VoxyConfig {
         this.sableServerRangeBlocks = Math.clamp(this.sableServerRangeBlocks, 0, 16384);
         this.sableGhostPruneBlocks = Math.clamp(this.sableGhostPruneBlocks, 0, 4096);
         this.sableGhostPruneTicks = Math.clamp(this.sableGhostPruneTicks, 0, 20 * 600);
-        this.sableGhostDebugBoxes = false;
     }
 
     public int getLodRenderDistanceBlocks() {

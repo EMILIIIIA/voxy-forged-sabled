@@ -225,7 +225,7 @@ public class ModelFactory {
 
         RawBakeResult result = new RawBakeResult(blockId, blockState);
         int allocation = this.downstream.download(MODEL_TEXTURE_SIZE*MODEL_TEXTURE_SIZE*2*4*6, ptr -> this.rawBakeResults.add(result.cpyBuf(ptr)));
-        int flags = this.bakery.renderToStream(blockState, this.downstream.getBufferId(), allocation);
+        int flags = this.bakery.renderToStream(blockState, this.mapper.getAppearance(blockId), this.downstream.getBufferId(), allocation);
         result.hasDarkenedTextures = (flags&2)!=0;
         result.isShaded = (flags&1)!=0;
         return true;
@@ -380,7 +380,9 @@ public class ModelFactory {
             }
         }
 
-        var colourProvider = getColourProvider(blockState.getBlock());
+        var appearance = this.mapper.getAppearance(blockId);
+        var materialState = appearance == null ? blockState : appearance.material();
+        var colourProvider = getColourProvider(materialState.getBlock());
 
         boolean isBiomeColourDependent = false;
         int constantTint = -1;
@@ -390,10 +392,10 @@ public class ModelFactory {
             // Dynamics). An exception here propagates off the bakery thread and crashes the game, so treat
             // such blocks as untinted instead.
             try {
-                isBiomeColourDependent = isBiomeDependentColour(colourProvider, blockState);
+                isBiomeColourDependent = isBiomeDependentColour(colourProvider, materialState);
                 if (!isBiomeColourDependent) {
                     // MC 1.21.1: DEFAULT_BIOME is now Holder<Biome>, need .value() to get Biome
-                    constantTint = captureColourConstant(colourProvider, blockState, DEFAULT_BIOME.value())|0xFF000000;
+                    constantTint = captureColourConstant(colourProvider, materialState, DEFAULT_BIOME.value())|0xFF000000;
                 }
             } catch (Throwable t) {
                 Logger.warn("Colour provider for " + blockState + " threw while being probed, treating the block as untinted", t);
@@ -439,7 +441,7 @@ public class ModelFactory {
             if (blockState.getBlock() instanceof LeavesBlock) {
                 blockRenderLayer = RenderType.solid();
             } else {
-                blockRenderLayer = ItemBlockRenderTypes.getChunkRenderType(blockState);
+                blockRenderLayer = ItemBlockRenderTypes.getChunkRenderType(materialState);
             }
         }
 
@@ -650,13 +652,13 @@ public class ModelFactory {
             // reading slot 0 of the LUT (it is flagged as biome dependent regardless).
             int biomeIndex = this.modelsRequiringBiomeColours.size() * this.biomes.size();
             MemoryUtil.memPutInt(uploadPtr, biomeIndex);
-            this.modelsRequiringBiomeColours.add(new Pair<>(modelId, blockState));
+            this.modelsRequiringBiomeColours.add(new Pair<>(modelId, materialState));
 
             if (!this.biomes.isEmpty()) {
                 uploadResult.biomeUploadIndex = biomeIndex;
                 long clrUploadPtr = (uploadResult.biomeUpload = new MemoryBuffer(4L * this.biomes.size())).address;
                 for (var biome : this.biomes) {
-                    int colour = biome == null ? -1 : (captureColourConstant(colourProvider, blockState, biome)|0xFF000000);
+                    int colour = biome == null ? -1 : (captureColourConstant(colourProvider, materialState, biome)|0xFF000000);
                     MemoryUtil.memPutInt(clrUploadPtr, colour); clrUploadPtr += 4;
                 }
             }

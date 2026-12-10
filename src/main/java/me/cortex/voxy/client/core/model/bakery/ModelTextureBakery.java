@@ -1,10 +1,13 @@
 package me.cortex.voxy.client.core.model.bakery;
 
+import me.cortex.voxy.common.compat.LodBlockAppearance;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.ItemBlockRenderTypes;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.neoforged.neoforge.client.model.data.ModelData;
 import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.world.level.BlockAndTintGetter;
 import net.minecraft.world.level.ColorResolver;
@@ -66,7 +69,16 @@ public class ModelTextureBakery {
         return meta;
     }
 
-    private void bakeBlockModel(BlockState state, RenderType layer) {
+    private static boolean isCreatePipe(BlockState state) {
+        var id = BuiltInRegistries.BLOCK.getKey(state.getBlock());
+        if (!"create".equals(id.getNamespace())) return false;
+        return switch (id.getPath()) {
+            case "fluid_pipe", "glass_fluid_pipe", "encased_fluid_pipe", "smart_fluid_pipe" -> true;
+            default -> false;
+        };
+    }
+
+    private void bakeBlockModel(BlockState state, RenderType layer, LodBlockAppearance appearance) {
         if (state.getRenderShape() == RenderShape.INVISIBLE) {
             return;//Dont bake if invisible
         }
@@ -77,10 +89,23 @@ public class ModelTextureBakery {
 
         int meta = getMetaFromLayer(layer);
 
-        // MC 1.21.1: collectParts() removed, use getQuads(state, direction, random) directly
+        boolean pipe = isCreatePipe(state);
+        ModelData data = ModelData.EMPTY;
+        if (pipe) {
+            data = model.getModelData(new BakeView(state, -1), BlockPos.ZERO, state, ModelData.EMPTY);
+            CreateLodModelData.addPipeConnections(state, data);
+        } else if (appearance != null) {
+            data = CreateLodModelData.copycat(model, appearance);
+            if (data == ModelData.EMPTY) {
+                // Fall back to the saved material for unfamiliar wrappers.
+                bakeBlockModel(appearance.material(), layer, null);
+                return;
+            }
+        }
         var randomSource = new SingleThreadedRandomSource(42L);
         for (Direction direction : new Direction[]{Direction.DOWN, Direction.UP, Direction.NORTH, Direction.SOUTH, Direction.WEST, Direction.EAST, null}) {
-            var quads = model.getQuads(state, direction, randomSource);
+            var quads = pipe || appearance != null ? model.getQuads(state, direction, randomSource, data, null)
+                    : model.getQuads(state, direction, randomSource);
             for (var quad : quads) {
                 this.vc.quad(quad, meta|(quad.isTinted()?4:0));
             }
@@ -97,77 +122,42 @@ public class ModelTextureBakery {
             metadata |= 4;//Has tint
             this.vc.setDefaultMeta(metadata);//Set the meta while baking
         }
-        Minecraft.getInstance().getBlockRenderer().renderLiquid(BlockPos.ZERO, new BlockAndTintGetter() {
-            @Override
-            public float getShade(Direction direction, boolean shaded) {
-                return 0;
-            }
-
-            @Override
-            public LevelLightEngine getLightEngine() {
-                return null;
-            }
-
-            @Override
-            public int getBrightness(LightLayer type, BlockPos pos) {
-                return 0;
-            }
-
-            @Override
-            public int getBlockTint(BlockPos pos, ColorResolver colorResolver) {
-                return 0;
-            }
-
-            @Nullable
-            @Override
-            public BlockEntity getBlockEntity(BlockPos pos) {
-                return null;
-            }
-
-            @Override
-            public BlockState getBlockState(BlockPos pos) {
-                if (shouldReturnAirForFluid(pos, face)) {
-                    return Blocks.AIR.defaultBlockState();
-                }
-
-                //Fixme:
-                // This makes it so that the top face of water is always air, if this is commented out
-                //  the up block will be a liquid state which makes the sides full
-                // if this is uncommented, that issue is fixed but e.g. stacking water layers ontop of eachother
-                //  doesnt fill the side of the block
-
-                //if (pos.getY() == 1) {
-                //    return Blocks.AIR.getDefaultState();
-                //}
-                return state;
-            }
-
-            @Override
-            public FluidState getFluidState(BlockPos pos) {
-                if (shouldReturnAirForFluid(pos, face)) {
-                    return Blocks.AIR.defaultBlockState().getFluidState();
-                }
-
-                return state.getFluidState();
-            }
-
-            @Override
-            public int getHeight() {
-                return 0;
-            }
-
-            // MC 1.21.1: getMinY() removed from LevelHeightAccessor interface
-            public int getMinY() {
-                return 0;
-            }
-
-            // MC 1.21.1: LevelHeightAccessor requires getMinBuildHeight()
-            @Override
-            public int getMinBuildHeight() {
-                return 0;
-            }
-        }, this.vc, state, state.getFluidState());
+        Minecraft.getInstance().getBlockRenderer().renderLiquid(BlockPos.ZERO,
+                new BakeView(state, face), this.vc, state, state.getFluidState());
         this.vc.setDefaultMeta(0);//Reset default meta
+    }
+
+    private record BakeView(BlockState state, int fluidFace) implements BlockAndTintGetter {
+        @Override
+        public float getShade(Direction direction, boolean shaded) { return 0; }
+
+        @Override
+        public LevelLightEngine getLightEngine() { return null; }
+
+        @Override
+        public int getBrightness(LightLayer type, BlockPos pos) { return 0; }
+
+        @Override
+        public int getBlockTint(BlockPos pos, ColorResolver resolver) { return 0; }
+
+        @Nullable
+        @Override
+        public BlockEntity getBlockEntity(BlockPos pos) { return null; }
+
+        @Override
+        public BlockState getBlockState(BlockPos pos) {
+            boolean air = fluidFace < 0 ? !BlockPos.ZERO.equals(pos) : shouldReturnAirForFluid(pos, fluidFace);
+            return air ? Blocks.AIR.defaultBlockState() : state;
+        }
+
+        @Override
+        public FluidState getFluidState(BlockPos pos) { return getBlockState(pos).getFluidState(); }
+
+        @Override
+        public int getHeight() { return 0; }
+
+        @Override
+        public int getMinBuildHeight() { return 0; }
     }
 
     private static boolean shouldReturnAirForFluid(BlockPos pos, int face) {
@@ -183,7 +173,7 @@ public class ModelTextureBakery {
     }
 
 
-    public int renderToStream(BlockState state, int streamBuffer, int streamOffset) {
+    public int renderToStream(BlockState state, LodBlockAppearance appearance, int streamBuffer, int streamOffset) {
         this.capture.clear();
         boolean isBlock = true;
         RenderType layer;
@@ -194,7 +184,7 @@ public class ModelTextureBakery {
             if (state.getBlock() instanceof LeavesBlock) {
                 layer = RenderType.solid();
             } else {
-                layer = ItemBlockRenderTypes.getChunkRenderType(state);
+                layer = ItemBlockRenderTypes.getChunkRenderType(appearance == null ? state : appearance.material());
             }
         }
 
@@ -239,7 +229,17 @@ public class ModelTextureBakery {
         boolean isAnyDarkend = false;
         if (isBlock) {
             this.vc.reset();
-            this.bakeBlockModel(state, layer);
+            if (appearance == null) {
+                this.bakeBlockModel(state, layer, null);
+            } else {
+                try {
+                    this.bakeBlockModel(state, layer, appearance);
+                } catch (RuntimeException | LinkageError e) {
+                    CreateLodModelData.reportFailure(e);
+                    this.vc.reset();
+                }
+                if (this.vc.isEmpty()) this.bakeBlockModel(appearance.material(), layer, null);
+            }
             isAnyShaded |= this.vc.anyShaded;
             isAnyDarkend |= this.vc.anyDarkendTex;
             if (!this.vc.isEmpty()) {//only render if there... is shit to render

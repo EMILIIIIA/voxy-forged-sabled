@@ -3,6 +3,7 @@ package me.cortex.voxy.common.world.other;
 import com.mojang.serialization.Dynamic;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import me.cortex.voxy.common.Logger;
+import me.cortex.voxy.common.compat.LodBlockAppearance;
 import me.cortex.voxy.common.config.IMappingStorage;
 import me.cortex.voxy.common.util.Pair;
 import net.minecraft.SharedConstants;
@@ -29,6 +30,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.HashMap;
 import java.util.Random;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
@@ -47,6 +49,7 @@ public class Mapper {
 
     private final ReentrantLock blockLock = new ReentrantLock();
     private final ConcurrentHashMap<BlockState, StateEntry> block2stateEntry = new ConcurrentHashMap<>(2000,0.75f, 10);
+    private final ConcurrentHashMap<LodBlockAppearance, StateEntry> appearance2stateEntry = new ConcurrentHashMap<>();
     private final ObjectArrayList<StateEntry> blockId2stateEntry = new ObjectArrayList<>();
 
 
@@ -126,6 +129,10 @@ public class Mapper {
                     continue;
                 }
                 sentries.add(sentry);
+                if (sentry.appearance != null) {
+                    this.appearance2stateEntry.putIfAbsent(sentry.appearance, sentry);
+                    continue;
+                }
                 var oldEntry = this.block2stateEntry.putIfAbsent(sentry.state, sentry);
                 if (oldEntry != null) {
                     //forceResave[0] |= true;
@@ -183,27 +190,59 @@ public class Mapper {
     }
 
     private StateEntry registerNewBlockState(BlockState state) {
+        StateEntry entry;
         this.blockLock.lock();
-        var entry = this.block2stateEntry.get(state);
-        if (entry != null) {
+        try {
+            entry = this.block2stateEntry.get(state);
+            if (entry != null) return entry;
+            entry = new StateEntry(this.blockId2stateEntry.size(), state);
+            this.persistBlockState(entry);
+            this.blockId2stateEntry.add(entry);
+            this.block2stateEntry.put(state, entry);
+        } finally {
             this.blockLock.unlock();
-            return entry;
         }
+        if (this.newStateCallback != null) this.newStateCallback.accept(entry);
+        return entry;
+    }
 
-        entry = new StateEntry(this.blockId2stateEntry.size(), state);
-        this.blockId2stateEntry.add(entry);
-        this.block2stateEntry.put(state, entry);
-        this.blockLock.unlock();
-
+    private void persistBlockState(StateEntry entry) {
         byte[] serialized = entry.serialize();
         ByteBuffer buffer = MemoryUtil.memAlloc(serialized.length);
-        buffer.put(serialized);
-        buffer.rewind();
-        this.storage.putIdMapping(entry.id | (BLOCK_STATE_TYPE<<30), buffer);
-        MemoryUtil.memFree(buffer);
+        try {
+            buffer.put(serialized).flip();
+            this.storage.putIdMapping(entry.id | (BLOCK_STATE_TYPE << 30), buffer);
+        } finally {
+            MemoryUtil.memFree(buffer);
+        }
+    }
 
-        if (this.newStateCallback!=null)this.newStateCallback.accept(entry);
-        return entry;
+    public int getIdForAppearance(LodBlockAppearance appearance) {
+        if (appearance.material() == null) return this.getIdForBlockState(appearance.shape());
+        StateEntry entry = this.appearance2stateEntry.get(appearance);
+        if (entry != null) return entry.id;
+
+        this.blockLock.lock();
+        try {
+            entry = this.appearance2stateEntry.get(appearance);
+            if (entry != null) return entry.id;
+            // Geometry uses a 20-bit block ID. Leave headroom for ordinary state mappings.
+            if (this.blockId2stateEntry.size() >= (1 << 20) - (1 << 14)) {
+                return this.getIdForBlockState(appearance.material());
+            }
+            entry = new StateEntry(this.blockId2stateEntry.size(), appearance.shape(), appearance);
+            this.persistBlockState(entry);
+            this.blockId2stateEntry.add(entry);
+            this.appearance2stateEntry.put(appearance, entry);
+        } finally {
+            this.blockLock.unlock();
+        }
+        if (this.newStateCallback != null) this.newStateCallback.accept(entry);
+        return entry.id;
+    }
+
+    public LodBlockAppearance getAppearance(int blockId) {
+        return this.blockId2stateEntry.get(blockId).appearance;
     }
 
     private BiomeEntry registerNewBiome(String biome) {
@@ -353,9 +392,16 @@ public class Mapper {
         public final int id;
         public final BlockState state;
         public final int opacity;
+        private final LodBlockAppearance appearance;
+
         public StateEntry(int id, BlockState state) {
+            this(id, state, null);
+        }
+
+        private StateEntry(int id, BlockState state, LodBlockAppearance appearance) {
             this.id = id;
             this.state = state;
+            this.appearance = appearance;
             //Override opacity of leaves to be solid
             if (state.getBlock() instanceof LeavesBlock) {
                 this.opacity = 15;
@@ -370,7 +416,14 @@ public class Mapper {
             try {
                 var serialized = new CompoundTag();
                 serialized.putInt("id", this.id);
-                serialized.put("block_state", BlockState.CODEC.encodeStart(NbtOps.INSTANCE, this.state).result().get());
+                serialized.put("block_state", BlockState.CODEC.encodeStart(NbtOps.INSTANCE, this.state).getOrThrow());
+                if (this.appearance != null) {
+                    serialized.put("voxy_material", BlockState.CODEC.encodeStart(NbtOps.INSTANCE, this.appearance.material()).getOrThrow());
+                    var parts = new CompoundTag();
+                    this.appearance.parts().forEach((part, material) ->
+                            parts.put(part, BlockState.CODEC.encodeStart(NbtOps.INSTANCE, material).getOrThrow()));
+                    serialized.put("voxy_material_parts", parts);
+                }
                 var out = new ByteArrayOutputStream();
                 NbtIo.writeCompressed(serialized, out);
                 return out.toByteArray();
@@ -415,7 +468,21 @@ public class Mapper {
                         return new StateEntry(id, state.getOrThrow());
                     }
                 } else {
-                    return new StateEntry(id, state.getOrThrow());
+                    BlockState shape = state.getOrThrow();
+                    if (!shape.isAir() && compound.contains("voxy_material")) {
+                        var material = BlockState.CODEC.parse(NbtOps.INSTANCE, compound.getCompound("voxy_material"))
+                                .result().filter(candidate -> !candidate.isAir());
+                        if (material.isPresent()) {
+                            var parts = new HashMap<String, BlockState>();
+                            var storedParts = compound.getCompound("voxy_material_parts");
+                            for (String key : storedParts.getAllKeys()) {
+                                BlockState.CODEC.parse(NbtOps.INSTANCE, storedParts.getCompound(key)).result()
+                                        .filter(candidate -> !candidate.isAir()).ifPresent(candidate -> parts.put(key, candidate));
+                            }
+                            return new StateEntry(id, shape, new LodBlockAppearance(shape, material.get(), parts));
+                        }
+                    }
+                    return new StateEntry(id, shape);
                 }
             } catch (IOException e) {
                 throw new RuntimeException(e);

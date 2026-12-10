@@ -75,7 +75,6 @@ public class VoxyRenderSystem {
     private final ViewportSelector<?> viewportSelector;
 
     private final AbstractRenderPipeline pipeline;
-    private boolean loggedSableDepthSource;
 
     // Fog state captured by MixinFogRenderer at the end of setupFog, i.e. after vanilla's
     // medium/effect fog AND every other mod's RenderFog listener have run. The LOD composite
@@ -340,13 +339,6 @@ public class VoxyRenderSystem {
                 viewport.sableVanillaDepthTexture = glGetNamedFramebufferAttachmentParameteri(
                         boundFB, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME);
                 viewport.sableSourceViewport.set(dims[0], dims[1], dims[2], dims[3]);
-            }
-            if (!this.loggedSableDepthSource) {
-                this.loggedSableDepthSource = true;
-                Logger.info("Sable near LOD: " + (viewport.sableVanillaDepthTexture != 0 ? "enabled" : "missing source depth texture")
-                        + ", pipeline=" + this.pipeline.getClass().getSimpleName()
-                        + ", source=" + dims[2] + "x" + dims[3] + ", LOD=" + viewport.width + "x" + viewport.height
-                        + ", depth attachment type=" + attachmentType);
             }
         }
         this.pipeline.preSetup(viewport);

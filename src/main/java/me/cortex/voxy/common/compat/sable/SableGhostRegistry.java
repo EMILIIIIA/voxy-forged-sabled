@@ -31,7 +31,7 @@ import java.util.concurrent.ConcurrentHashMap;
  *   <li><b>Bake:</b> a sub-level's blocks are written into the sections it currently occupies
  *       ({@link #setShipBlocks}). Because they live in Voxy's own storage, they are rendered by the
  *       normal LOD pipeline and survive Sable unloading the structure.</li>
- *   <li><b>Co-existence:</b> {@link #mergeIncoming} is called for every terrain section Voxy ingests.
+ *   <li><b>Co-existence:</b> {@link #insertTerrain} is called for every terrain section Voxy ingests.
  *       Ghost cells are merged into the incoming data and the terrain value underneath them is
  *       remembered ({@code baseline}), so terrain keeps streaming in and the structure does not get
  *       erased when the player walks up to it.</li>
@@ -64,6 +64,16 @@ public final class SableGhostRegistry {
     }
 
     private static final Map<WorldEngine, SableGhostRegistry> REGISTRIES = new ConcurrentHashMap<>();
+    private static final Object[] UPDATE_LOCKS = new Object[256];
+
+    static {
+        java.util.Arrays.setAll(UPDATE_LOCKS, index -> new Object());
+    }
+
+    private static Object updateLock(WorldEngine engine, int x, int y, int z) {
+        long key = key(x >> 1, y >> 1, z >> 1);
+        return UPDATE_LOCKS[(Long.hashCode(key * 0x9e3779b97f4a7c15L) ^ System.identityHashCode(engine)) & 255];
+    }
 
     /**
      * Packed light byte for ghost voxels: sky light 15, block light 0.
@@ -85,12 +95,6 @@ public final class SableGhostRegistry {
     private final Map<UUID, GhostShip> ships = new HashMap<>();
     private final Object lock = new Object();
     private volatile boolean hasGhosts;
-    private long rebuilds;
-    private long mergedSections;
-    private long mergeNanos;
-    private long writeNanos;
-    private long maxWriteNanos;
-    private long writeCount;
 
     private SableGhostRegistry(final WorldEngine engine) {
         this.engine = engine;
@@ -101,13 +105,16 @@ public final class SableGhostRegistry {
         return REGISTRIES.computeIfAbsent(engine, SableGhostRegistry::new);
     }
 
-    /** Hot path: called from the ingest worker for every section, must be cheap when unused. */
-    public static void mergeIncoming(final WorldEngine engine, final VoxelizedSection section) {
-        final SableGhostRegistry registry = REGISTRIES.get(engine);
-        if (registry == null || !registry.hasGhosts) {
-            return;
+    /** Serializes terrain publication against ghost writes touching the same base world section. */
+    public static void insertTerrain(WorldEngine engine, VoxelizedSection section, boolean hasTerrainData) {
+        if (hasTerrainData) WorldConversionFactory.mipSection(section, engine.getMapper());
+        synchronized (updateLock(engine, section.x, section.y, section.z)) {
+            SableGhostRegistry registry = REGISTRIES.get(engine);
+            if (registry != null && registry.hasGhosts && registry.merge(section)) {
+                WorldConversionFactory.mipSection(section, engine.getMapper());
+            }
+            WorldUpdater.insertUpdate(engine, section);
         }
-        registry.merge(section);
     }
 
     /** Drops all ghost state for a world (level unload / engine shutdown). */
@@ -123,28 +130,27 @@ public final class SableGhostRegistry {
     // Ingest merge
     // ---------------------------------------------------------------------------------------------
 
-    private void merge(final VoxelizedSection section) {
-        final long t0 = System.nanoTime();
+    private boolean merge(final VoxelizedSection section) {
         final GhostSection ghost;
         synchronized (this.lock) {
             ghost = this.sections.get(key(section.x, section.y, section.z));
         }
-        if (ghost == null) {
-            return;
-        }
+        if (ghost == null) return false;
         synchronized (ghost) {
-            if (ghost.ghost.isEmpty()) {
-                return;
-            }
+            // This terrain snapshot supersedes every old baseline in this sector, even if
+            // a ghost was just removed from the union and has not finished its cleanup write.
+            ghost.baseline.clear();
+            if (ghost.ghost.isEmpty()) return false;
             final long[] data = section.section;
             for (final Long2LongMap.Entry entry : ghost.ghost.long2LongEntrySet()) {
                 final int idx = (int) entry.getLongKey();
-                ghost.baseline.put(idx, data[idx]);
-                data[idx] = entry.getLongValue() | GHOST_VOXEL_BIT;
+                if (Mapper.isAir(data[idx])) {
+                    ghost.baseline.put(idx, data[idx]);
+                    data[idx] = entry.getLongValue() | GHOST_VOXEL_BIT;
+                }
             }
             section.lvl0NonAirCount = countNonAir(data);
-            this.mergedSections++;
-            this.mergeNanos += System.nanoTime() - t0;
+            return true;
         }
     }
 
@@ -159,7 +165,7 @@ public final class SableGhostRegistry {
      * Publishes the freshly baked cells of one structure.
      *
      * @param id            stable structure id (Sable sub-level UUID)
-     * @param bake          cells per section, see {@link #bakeCells}
+     * @param bake          cells per section
      * @param lastPose      pose used for this bake, only stored for diagnostics
      * @param stillPresent  {@code true} while Sable still tracks the structure. When {@code false}
      *                      the cells are kept (that is the whole point) but marked stale.
@@ -250,7 +256,6 @@ public final class SableGhostRegistry {
                 touched.add(key(ghost.sx, ghost.sy, ghost.sz));
             }
             this.ships.clear();
-            this.hasGhosts = false;
         }
         this.rebuild(touched);
     }
@@ -279,7 +284,9 @@ public final class SableGhostRegistry {
                     wanted = new Long2LongOpenHashMap(ghost.ghost);
                 }
             }
-            this.writeSection(ghost, wanted);
+            synchronized (updateLock(this.engine, ghost.sx, ghost.sy, ghost.sz)) {
+                this.writeSection(ghost, wanted);
+            }
             synchronized (this.lock) {
                 synchronized (ghost) {
                     if (ghost.ghost.isEmpty() && ghost.baseline.isEmpty()) {
@@ -294,7 +301,6 @@ public final class SableGhostRegistry {
     }
 
     private void writeSection(final GhostSection ghost, final Long2LongOpenHashMap wanted) {
-        final long t0 = System.nanoTime();
         try {
             final long[] level0 = this.readLevel0(ghost);
             final Long2LongOpenHashMap knownBaseline;
@@ -313,9 +319,13 @@ public final class SableGhostRegistry {
             final Long2LongOpenHashMap additions = new Long2LongOpenHashMap();
             for (final Long2LongMap.Entry entry : wanted.long2LongEntrySet()) {
                 final int idx = (int) entry.getLongKey();
-                if (!knownBaseline.containsKey(idx)) {
-                    additions.put(idx, level0[idx]);
+                long underlying = knownBaseline.getOrDefault(idx, level0[idx]);
+                if ((underlying & GHOST_VOXEL_BIT) != 0) {
+                    // This can be an old cached ghost read before a new terrain snapshot arrives.
+                    underlying = Mapper.airWithLight(Mapper.getLightId(underlying));
                 }
+                if (!Mapper.isAir(underlying)) continue;
+                additions.put(idx, underlying);
                 level0[idx] = entry.getLongValue() | GHOST_VOXEL_BIT;
             }
             // Only touch the baseline cells that actually changed, so a terrain ingest that ran
@@ -328,7 +338,7 @@ public final class SableGhostRegistry {
                     }
                 }
                 for (final Long2LongMap.Entry entry : additions.long2LongEntrySet()) {
-                    ghost.baseline.putIfAbsent(entry.getLongKey(), entry.getLongValue());
+                    ghost.baseline.put(entry.getLongKey(), entry.getLongValue());
                 }
             }
 
@@ -341,11 +351,6 @@ public final class SableGhostRegistry {
             // the renderer may not consider it part of the world it draws.
             this.engine.markActive();
             WorldUpdater.insertUpdate(this.engine, section);
-            final long elapsed = System.nanoTime() - t0;
-            this.writeNanos += elapsed;
-            if (elapsed > this.maxWriteNanos) this.maxWriteNanos = elapsed;
-            this.writeCount++;
-            this.rebuilds++;
             // Nudge the renderer: a section written into a top-level node that was built before it
             // existed is not picked up until the node re-reads its children. Emitting a
             // child-existence change for every ancestor makes NodeManager add the new child (and
@@ -362,13 +367,6 @@ public final class SableGhostRegistry {
                     parent.release();
                 }
             }
-            // Read the section back: if another structure (or a concurrent terrain ingest) clobbered
-            // these cells, the ghost is in the store but not on screen - exactly the symptom to catch.
-            final long present = this.countCellsInSection(ghost, wanted);
-            if (present != wanted.size()) {
-                Logger.warn("[Voxy] Sable LOD: section " + ghost.sx + "," + ghost.sy + "," + ghost.sz
-                        + " holds " + present + "/" + wanted.size() + " ghost cells right after writing");
-            }
         } catch (final IllegalStateException e) {
             // World went away mid-frame (level change) - the registry is discarded with the engine.
             Logger.warn("[Voxy] Sable LOD: dropping ghost write, world is no longer live");
@@ -377,19 +375,6 @@ public final class SableGhostRegistry {
         }
     }
 
-    /** How many of the given cells are in this section right now (write verification). */
-    private long countCellsInSection(final GhostSection ghost, final Long2LongOpenHashMap cells) {
-        final long[] level0 = this.readLevel0(ghost);
-        long present = 0;
-        for (final Long2LongMap.Entry entry : cells.long2LongEntrySet()) {
-            if ((level0[(int) entry.getLongKey()] & ~GHOST_VOXEL_BIT) == entry.getLongValue()) {
-                present++;
-            }
-        }
-        return present;
-    }
-
-    /** Copies the 16&sup3; level-0 slice of the 32&sup3; world section that owns this chunk section. */
     private long[] readLevel0(final GhostSection ghost) {
         final long[] out = new long[LEVEL0_VOLUME];
         final WorldSection worldSection = this.engine.acquire(0, ghost.sx >> 1, ghost.sy >> 1, ghost.sz >> 1);
@@ -411,121 +396,21 @@ public final class SableGhostRegistry {
         return out;
     }
 
-    // ---------------------------------------------------------------------------------------------
-    // Queries
-    // ---------------------------------------------------------------------------------------------
-
-    private long liveCells() {
-        long cells = 0;
-        synchronized (this.lock) {
-            for (final GhostSection section : this.sections.values()) {
-                cells += section.ghost.size();
-            }
-        }
-        return cells;
-    }
-
-    public boolean hasGhosts() {
-        return this.hasGhosts;
-    }
-
-    public int shipCount() {
-        synchronized (this.lock) {
-            return this.ships.size();
-        }
-    }
-
     public int sectionCount() {
         synchronized (this.lock) {
             return this.sections.size();
         }
     }
 
-    public long rebuildCount() {
-        return this.rebuilds;
-    }
-
-    public long mergedSectionCount() {
-        return this.mergedSections;
-    }
-
-    /** Human readable dump for {@code /voxy sable status}. */
     public List<String> describe() {
-        final List<String> out = new ArrayList<>();
-        out.add("perf: ghost writes=" + this.writeCount
-                + " avg=" + String.format(java.util.Locale.ROOT, "%.2f", this.writeCount == 0 ? 0.0 : this.writeNanos / 1.0e6 / this.writeCount) + " ms"
-                + " max=" + String.format(java.util.Locale.ROOT, "%.2f", this.maxWriteNanos / 1.0e6) + " ms"
-                + ", terrain merges=" + this.mergedSections
-                + " avg=" + String.format(java.util.Locale.ROOT, "%.1f", this.mergedSections == 0 ? 0.0 : this.mergeNanos / 1.0e3 / this.mergedSections) + " us"
-                + ", ghost cells live=" + this.liveCells());
         synchronized (this.lock) {
-            out.add("structures: " + this.ships.size() + ", ghost sections: " + this.sections.size()
-                    + ", writes: " + this.rebuilds + ", terrain merges: " + this.mergedSections);
-            for (final GhostShip ship : this.ships.values()) {
-                out.add("  " + ship.id + (ship.present ? " [tracked]" : " [ghost]")
-                        + " cells=" + ship.cellCount + " sections=" + ship.cellsBySection.size()
-                        + " bakes=" + ship.bakes + " pose=" + formatPose(ship.lastPose));
-            }
+            return List.of("Published snapshots: " + this.ships.size() + ", LOD sections: " + this.sections.size());
         }
-        return out;
     }
 
-    private static String formatPose(final double[] pose) {
-        if (pose == null || pose.length < 3) {
-            return "?";
-        }
-        return String.format(java.util.Locale.ROOT, "%.1f/%.1f/%.1f", pose[0], pose[1], pose[2]);
-    }
 
-    /** Decodes a packed section key back into {@code {x, y, z}} (16&sup3; section coordinates). */
     public static int[] decodeSectionKey(final long key) {
         return new int[]{unkeyX(key), unkeyY(key), unkeyZ(key)};
-    }
-
-    /**
-     * How many of the given cells are actually present in the world right now. This is a write-path
-     * probe: it reads the engine back without involving the renderer, so "ghost written but not drawn"
-     * can be told apart from "ghost never written".
-     */
-    public long countCellsPresent(final Map<Long, Long2LongOpenHashMap> cellsBySection) {
-        long present = 0;
-        int examined = 0;
-        for (final Map.Entry<Long, Long2LongOpenHashMap> entry : cellsBySection.entrySet()) {
-            if (examined++ >= 512) {
-                break;
-            }
-            final long key = entry.getKey();
-            final int sx = unkeyX(key);
-            final int sy = unkeyY(key);
-            final int sz = unkeyZ(key);
-            final WorldSection worldSection;
-            try {
-                worldSection = this.engine.acquireIfExists(0, sx >> 1, sy >> 1, sz >> 1);
-            } catch (final IllegalStateException e) {
-                return present;
-            }
-            if (worldSection == null) {
-                continue;
-            }
-            try {
-                final long[] full = worldSection.copyData();
-                final int ox = (sx & 1) * 16;
-                final int oy = (sy & 1) * 16;
-                final int oz = (sz & 1) * 16;
-                for (final Long2LongMap.Entry cell : entry.getValue().long2LongEntrySet()) {
-                    final int idx = (int) cell.getLongKey();
-                    final int lx = idx & 15;
-                    final int lz = (idx >> 4) & 15;
-                    final int ly = (idx >> 8) & 15;
-                    if (full[WorldSection.getIndex(ox + lx, oy + ly, oz + lz)] == (cell.getLongValue() | GHOST_VOXEL_BIT)) {
-                        present++;
-                    }
-                }
-            } finally {
-                worldSection.release();
-            }
-        }
-        return present;
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -616,7 +501,7 @@ public final class SableGhostRegistry {
         final int sx;
         final int sy;
         final int sz;
-        final Map<UUID, Long2LongOpenHashMap> parts = new HashMap<>();
+        final Map<UUID, Long2LongOpenHashMap> parts = new java.util.TreeMap<>();
         final Long2LongOpenHashMap ghost = new Long2LongOpenHashMap();
         final Long2LongOpenHashMap baseline = new Long2LongOpenHashMap();
 
@@ -626,7 +511,7 @@ public final class SableGhostRegistry {
             this.sz = sz;
         }
 
-        void rebuildUnion() {
+        synchronized void rebuildUnion() {
             this.ghost.clear();
             for (final Long2LongOpenHashMap part : this.parts.values()) {
                 this.ghost.putAll(part);

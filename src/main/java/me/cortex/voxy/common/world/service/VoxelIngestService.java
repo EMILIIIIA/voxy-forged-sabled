@@ -1,9 +1,9 @@
 package me.cortex.voxy.common.world.service;
 
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
-import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import me.cortex.voxy.common.Logger;
-import me.cortex.voxy.common.compat.LittleTilesLodCompat;
+import me.cortex.voxy.common.compat.BlockEntityLodOverrides;
+import me.cortex.voxy.common.compat.LodBlockAppearance;
 import me.cortex.voxy.common.compat.sable.SableGhostRegistry;
 import me.cortex.voxy.common.thread.Service;
 import me.cortex.voxy.common.thread.ServiceManager;
@@ -11,14 +11,10 @@ import me.cortex.voxy.common.voxelization.ILightingSupplier;
 import me.cortex.voxy.common.voxelization.VoxelizedSection;
 import me.cortex.voxy.common.voxelization.WorldConversionFactory;
 import me.cortex.voxy.common.world.WorldEngine;
-import me.cortex.voxy.common.world.WorldUpdater;
 import me.cortex.voxy.commonImpl.VoxyCommon;
 import me.cortex.voxy.commonImpl.WorldIdentifier;
-import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.world.level.LightLayer;
-import net.minecraft.world.level.block.entity.BlockEntity;
-import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
@@ -30,7 +26,7 @@ import java.util.concurrent.ConcurrentLinkedDeque;
 public class VoxelIngestService {
     private static final ThreadLocal<VoxelizedSection> SECTION_CACHE = ThreadLocal.withInitial(VoxelizedSection::createEmpty);
     private final Service service;
-    private record IngestSection(int cx, int cy, int cz, WorldEngine world, LevelChunkSection section, DataLayer blockLight, DataLayer skyLight, Int2ObjectMap<BlockState> tileOverrides){}
+    private record IngestSection(int cx, int cy, int cz, WorldEngine world, LevelChunkSection section, DataLayer blockLight, DataLayer skyLight, Int2ObjectMap<LodBlockAppearance> appearanceOverrides){}
     private final ConcurrentLinkedDeque<IngestSection> ingestQueue = new ConcurrentLinkedDeque<>();
 
     public VoxelIngestService(ServiceManager pool) {
@@ -47,11 +43,7 @@ public class VoxelIngestService {
         if (section.hasOnlyAir() && task.blockLight==null && task.skyLight==null) {//If the chunk section has lighting data, propagate it
             vs.zero();
             //Sable sub-level ghosts own their cells: even a fully air terrain section must keep them.
-            SableGhostRegistry.mergeIncoming(task.world, vs);
-            if (vs.lvl0NonAirCount != 0) {
-                WorldConversionFactory.mipSection(vs, task.world.getMapper());
-            }
-            WorldUpdater.insertUpdate(task.world, vs);
+            SableGhostRegistry.insertTerrain(task.world, vs, false);
         } else {
             VoxelizedSection csec = WorldConversionFactory.convert(
                     SECTION_CACHE.get(),
@@ -59,12 +51,10 @@ public class VoxelIngestService {
                     section.getStates(),
                     section.getBiomes(),
                     getLightingSupplier(task),
-                    task.tileOverrides()
+                    task.appearanceOverrides()
             );
             //Re-apply any Sable sub-level structure baked into this section, remembering the terrain underneath it
-            SableGhostRegistry.mergeIncoming(task.world, csec);
-            WorldConversionFactory.mipSection(csec, task.world.getMapper());
-            WorldUpdater.insertUpdate(task.world, csec);
+            SableGhostRegistry.insertTerrain(task.world, csec, true);
         }
     }
 
@@ -155,8 +145,8 @@ public class VoxelIngestService {
         var blp = lightingProvider.getLayerListener(LightLayer.BLOCK);
         var slp = lightingProvider.getLayerListener(LightLayer.SKY);
 
-        // Per-section representative BlockState overrides for blocks with no bakeable model (LittleTiles tile-blocks).
-        final Int2ObjectMap<Int2ObjectMap<BlockState>> tileOverrides = buildTileOverrides(chunk);
+        // Snapshot dynamic materials before handing the chunk sections to the ingest workers.
+        final Int2ObjectMap<Int2ObjectMap<LodBlockAppearance>> appearanceOverrides = BlockEntityLodOverrides.collect(chunk);
 
         // MC 1.21.1: LevelChunk.getMinSectionY() → chunk.getLevel().getMinSection()
         i = chunk.getLevel().getMinSection() - 1;
@@ -181,7 +171,7 @@ public class VoxelIngestService {
             //    continue;
             //}
             engine.markActive();
-            this.ingestQueue.add(new IngestSection(chunk.getPos().x, i, chunk.getPos().z, engine, section, bl, sl, tileOverrides.get(i)));//TODO: fixme, this is technically not safe todo on the chunk load ingest, we need to copy the section data so it cant be modified while being read
+            this.ingestQueue.add(new IngestSection(chunk.getPos().x, i, chunk.getPos().z, engine, section, bl, sl, appearanceOverrides.get(i)));//TODO: fixme, this is technically not safe todo on the chunk load ingest, we need to copy the section data so it cant be modified while being read
             try {
                 this.service.execute();
             } catch (Exception e) {
@@ -202,41 +192,51 @@ public class VoxelIngestService {
 
     //Utility method to ingest a chunk into the given WorldIdentifier or world
     public static boolean tryIngestChunk(WorldIdentifier worldId, LevelChunk chunk) {
-        if (worldId == null) return false;
+        var engine = ingestEngine(worldId);
+        if (engine == null || engine.instanceIn == null) return false;
+        return engine.instanceIn.getIngestService().enqueueIngest(engine, chunk);
+    }
+
+    private static WorldEngine ingestEngine(WorldIdentifier worldId) {
+        if (worldId == null) return null;
         var instance = VoxyCommon.getInstance();
-        if (instance == null) return false;
-        if (!instance.isIngestEnabled(worldId)) return false;
-        var engine = instance.getOrCreate(worldId);
-        if (engine == null) return false;
-        return instance.getIngestService().enqueueIngest(engine, chunk);
+        return instance != null && instance.isIngestEnabled(worldId) ? instance.getOrCreate(worldId) : null;
+    }
+
+    /** A copycat can change texture without changing the chunk palette or its light. */
+    public static void refreshCopycatSection(LevelChunk chunk, int sectionY) {
+        var level = chunk.getLevel();
+        int index = sectionY - level.getMinSection();
+        if (index < 0 || index >= chunk.getSections().length) return;
+        LevelChunkSection section = chunk.getSections()[index];
+        if (section == null || section.hasOnlyAir()) return;
+
+        var pos = SectionPos.of(chunk.getPos(), sectionY);
+        var lighting = level.getLightEngine();
+        boolean hasLight = lighting.getDebugSectionType(LightLayer.SKY, pos) == LayerLightSectionStorage.SectionType.LIGHT_AND_DATA
+                || lighting.getDebugSectionType(LightLayer.BLOCK, pos) == LayerLightSectionStorage.SectionType.LIGHT_AND_DATA;
+        if (!hasLight) return;
+
+        var engine = ingestEngine(WorldIdentifier.of(level));
+        if (engine == null || engine.instanceIn == null) return;
+        var service = engine.instanceIn.getIngestService();
+        if (!service.service.isLive() || !engine.isLive()) return;
+        var block = lighting.getLayerListener(LightLayer.BLOCK).getDataLayerData(pos);
+        var sky = lighting.getLayerListener(LightLayer.SKY).getDataLayerData(pos);
+        engine.markActive();
+        service.ingestQueue.add(new IngestSection(pos.x(), pos.y(), pos.z(), engine, section,
+                block == null ? null : block.copy(), sky == null ? null : sky.copy(),
+                BlockEntityLodOverrides.collect(chunk).get(sectionY)));
+        try {
+            service.service.execute();
+        } catch (IllegalStateException e) {
+            if (service.service.isLive()) throw e;
+        }
     }
 
     //Try to automatically ingest the chunk into the correct world
     public static boolean tryAutoIngestChunk(LevelChunk chunk) {
         return tryIngestChunk(WorldIdentifier.of(chunk.getLevel()), chunk);
-    }
-
-    private static Int2ObjectMap<Int2ObjectMap<BlockState>> buildTileOverrides(LevelChunk chunk) {
-        Int2ObjectMap<Int2ObjectMap<BlockState>> bySection = new Int2ObjectOpenHashMap<>();
-        if (!LittleTilesLodCompat.PRESENT) {
-            return bySection;
-        }
-        for (var entry : chunk.getBlockEntities().entrySet()) {
-            final BlockEntity be = entry.getValue();
-            if (!LittleTilesLodCompat.isTileEntity(be)) {
-                continue;
-            }
-            final BlockState rep = LittleTilesLodCompat.representativeState(be);
-            if (rep == null) {
-                continue;
-            }
-            final BlockPos pos = entry.getKey();
-            final int sectionY = SectionPos.blockToSectionCoord(pos.getY());
-            // Section-local voxel index, matching WorldConversionFactory.convert: (y<<8)|(z<<4)|x
-            final int idx = ((pos.getY() & 15) << 8) | ((pos.getZ() & 15) << 4) | (pos.getX() & 15);
-            bySection.computeIfAbsent(sectionY, k -> new Int2ObjectOpenHashMap<>()).put(idx, rep);
-        }
-        return bySection;
     }
 
     private boolean rawIngest0(WorldEngine engine, LevelChunkSection section, int x, int y, int z, DataLayer bl, DataLayer sl) {
@@ -253,7 +253,7 @@ public class VoxelIngestService {
     public static boolean rawIngest(WorldIdentifier id, LevelChunkSection section, int x, int y, int z, DataLayer bl, DataLayer sl) {
         if (id == null) return false;
         var engine = id.getOrCreateEngine();
-        if (engine == null) return false;
+        if (engine == null || engine.instanceIn == null) return false;
         return rawIngest(engine, section, x, y, z, bl, sl);
     }
 

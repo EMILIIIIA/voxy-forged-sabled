@@ -35,7 +35,7 @@ public final class SableBridge {
             }
             present = loaded;
             if (loaded) {
-                Logger.info("[Voxy] Sable detected - sub-level LOD bridge available (/voxy sable)");
+                Logger.info("[Voxy] Sable LOD bridge enabled");
             }
         }
         return present;
@@ -70,6 +70,11 @@ public final class SableBridge {
         }
     }
 
+    public static void sampleAttachmentFrame(float partialTick) {
+        if (!isPresent() || disabledAfterFailure || !VoxyConfig.CONFIG.sableCompat) return;
+        SableBaker.sampleAttachmentFrame(partialTick);
+    }
+
     /** Called when the client leaves a world so the per-world ghost table is released. */
     public static void onLevelUnload() {
         if (!isPresent()) {
@@ -90,28 +95,14 @@ public final class SableBridge {
         }
         out.add("Sable: installed, bridge " + (VoxyConfig.CONFIG.sableCompat ? "enabled" : "disabled")
                 + (disabledAfterFailure ? " (disabled after an error, check the log)" : ""));
-        out.add("bake distance: > " + VoxyConfig.CONFIG.sableBakeMinChunks + " chunks"
+        out.add("Bake interval: " + VoxyConfig.CONFIG.sableBakeIntervalTicks + " ticks"
+                + (VoxyConfig.CONFIG.sableBakeMinChunks > 0 ? ", publish override " + VoxyConfig.CONFIG.sableBakeMinChunks + " chunks" : "")
                 + (VoxyConfig.CONFIG.sableBakeMaxChunks > 0 ? " up to " + VoxyConfig.CONFIG.sableBakeMaxChunks + " chunks" : "")
-                + ", interval " + VoxyConfig.CONFIG.sableBakeIntervalTicks + " ticks");
+                + ".");
         try {
             SableBaker.appendStatus(out);
         } catch (final Throwable t) {
             out.add("  (status unavailable: " + t + ")");
-        }
-        return out;
-    }
-
-    /** Diagnostic dump: pose, bounds, plot range, chosen coordinate space and validation error. */
-    public static List<String> debug() {
-        final List<String> out = new ArrayList<>();
-        if (!isPresent()) {
-            out.add("Sable: not installed");
-            return out;
-        }
-        try {
-            SableBaker.appendDebug(out);
-        } catch (final Throwable t) {
-            out.add("debug failed: " + t);
         }
         return out;
     }
@@ -139,33 +130,6 @@ public final class SableBridge {
         }
     }
 
-    /** Diagnostic: bake every known structure once, ignoring the distance gate. */
-    public static int forceBakeNow() {
-        if (!isPresent()) {
-            return 0;
-        }
-        try {
-            return SableBaker.forceBakeNow();
-        } catch (final Throwable t) {
-            Logger.error("[Voxy] Forced Sable bake failed", t);
-            return 0;
-        }
-    }
-
-    /** Write-path probe: is each structure's ghost actually in Voxy's store (renderer not involved)? */
-    public static List<String> probe() {
-        final List<String> out = new ArrayList<>();
-        if (!isPresent()) {
-            out.add("Sable: not installed");
-            return out;
-        }
-        try {
-            SableBaker.appendProbe(out);
-        } catch (final Throwable t) {
-            out.add("probe failed: " + t);
-        }
-        return out;
-    }
     /** Writes the captured ghosts of this world to disk right now. */
     public static void saveGhosts() {
         if (!isPresent()) {

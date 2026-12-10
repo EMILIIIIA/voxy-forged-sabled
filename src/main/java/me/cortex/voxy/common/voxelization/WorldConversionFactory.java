@@ -1,6 +1,7 @@
 package me.cortex.voxy.common.voxelization;
 
 import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
+import me.cortex.voxy.common.compat.LodBlockAppearance;
 import me.cortex.voxy.common.world.other.Mapper;
 import me.cortex.voxy.common.world.other.Mipper;
 import net.caffeinemc.mods.lithium.common.world.chunk.LithiumHashPalette;
@@ -165,7 +166,7 @@ public class WorldConversionFactory {
     }
 
     /**
-     * @param tileOverrides optional per-voxel {@link BlockState} overrides keyed by section-local voxel index
+     * @param tileOverrides optional per-voxel {@link LodBlockAppearance} overrides keyed by section-local voxel index
      *                      ({@code (y&lt;&lt;8)|(z&lt;&lt;4)|x}); used to substitute a representative state for blocks that
      *                      have no bakeable model (e.g. LittleTiles tile-blocks). May be {@code null}.
      */
@@ -174,7 +175,7 @@ public class WorldConversionFactory {
                                            PalettedContainer<BlockState> blockContainer,
                                            PalettedContainerRO<Holder<Biome>> biomeContainer,
                                            ILightingSupplier lightSupplier,
-                                           it.unimi.dsi.fastutil.ints.Int2ObjectMap<BlockState> tileOverrides) {
+                                           it.unimi.dsi.fastutil.ints.Int2ObjectMap<LodBlockAppearance> tileOverrides) {
 
         //Cheat by creating a local pallet then read the data directly
 
@@ -239,8 +240,8 @@ public class WorldConversionFactory {
                 sample >>>= eBits;
 
                 if (tileOverrides != null) {
-                    BlockState ov = tileOverrides.get(i);
-                    if (ov != null) bId = stateMapper.getIdForBlockState(ov);
+                    LodBlockAppearance ov = tileOverrides.get(i);
+                    if (ov != null) bId = stateMapper.getIdForAppearance(ov);
                 }
 
                 byte light = lightSupplier.supply(i&0xF, (i>>8)&0xF, (i>>4)&0xF);
@@ -261,8 +262,8 @@ public class WorldConversionFactory {
                 for (int i = 0; i <= 0xFFF; i++) {
                     int vId = bId;
                     if (tileOverrides != null) {
-                        BlockState ov = tileOverrides.get(i);
-                        if (ov != null) vId = stateMapper.getIdForBlockState(ov);
+                        LodBlockAppearance ov = tileOverrides.get(i);
+                        if (ov != null) vId = stateMapper.getIdForAppearance(ov);
                     }
                     byte light = lightSupplier.supply(i&0xF, (i>>8)&0xF, (i>>4)&0xF);
                     data[i] = Mapper.composeMappingId(light, vId, biomes[Integer.compress(i,0b1100_1100_1100)]);

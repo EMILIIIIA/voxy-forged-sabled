@@ -1,5 +1,6 @@
 package me.cortex.voxy.client.compat.sable;
 
+import dev.ryanhcode.sable.api.block.BlockEntitySubLevelActor;
 import dev.ryanhcode.sable.api.sublevel.ClientSubLevelContainer;
 import dev.ryanhcode.sable.api.sublevel.SubLevelContainer;
 import dev.ryanhcode.sable.companion.math.BoundingBox3dc;
@@ -26,18 +27,24 @@ import net.minecraft.nbt.NbtIo;
 import net.minecraft.nbt.Tag;
 import net.minecraft.util.Mth;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.Biomes;
 import net.minecraft.world.level.block.state.BlockState;
+import me.cortex.voxy.common.compat.BlockEntityLodOverrides;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import org.joml.Matrix4x3d;
 import org.joml.Vector3d;
 
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -58,6 +65,11 @@ import java.util.UUID;
 final class SableBaker {
     /** Per-structure state, only on the client thread. */
     private static final Map<UUID, Tracked> TRACKED = new HashMap<>();
+    private static final Map<UUID, Attachment> ATTACHMENTS = new HashMap<>();
+    private static final LinkedHashSet<UUID> PENDING_SWIVELS = new LinkedHashSet<>();
+    private static final int ATTACHMENT_LIMIT = 128;
+    private static final int ATTACHMENT_BLOCK_LIMIT = 8192;
+    private static long nextAttachmentScan;
     private static final Vector3d TMP = new Vector3d();
     private static final Vector3d[] CORNERS = new Vector3d[8];
 
@@ -74,18 +86,42 @@ final class SableBaker {
     private static boolean warnedNoPlot;
     private static String loadedWorldId;
     private static long lastPersistTick = -1_000_000L;
-    private static long bakeNanos;
-    private static long bakeMaxNanos;
-    private static int bakeCount;
+    private static boolean dirtyGhostFile;
 
     private SableBaker() {}
+
+    private static final class Attachment {
+        final UUID id;
+        final UUID parent;
+        final Entity entity;
+        ClientSubLevel parentView;
+        final net.minecraft.core.BlockPos controller;
+        List<SableAttachments.Cell> cells;
+        Matrix4x3d transform;
+        Matrix4x3d lastOwnerPlot;
+        int missingTicks;
+        long nextSnapshot;
+        boolean sampledFrame;
+
+        Attachment(UUID parent, Entity entity, net.minecraft.core.BlockPos controller, List<SableAttachments.Cell> cells, long now) {
+            this.id = entity.getUUID();
+            this.parent = parent;
+            this.entity = entity;
+            this.controller = controller;
+            this.cells = cells;
+            this.nextSnapshot = now + 40;
+        }
+    }
 
     private static final class Tracked {
         final UUID id;
         double[] pose;
         boolean baked;
+        boolean swivel;
+        List<SableAttachments.Cell> swivelCells;
+        Matrix4x3d latestSwivelTransform;
+        double[] latestSwivelPose;
         boolean present = true;
-        int missingScans;
         double offsetX;
         double offsetY;
         double offsetZ;
@@ -102,14 +138,12 @@ final class SableBaker {
         /** Bumped on every successful bake, compared with {@link #flushedVersion} to know when to write. */
         int cacheVersion;
         int flushedVersion = -1;
-        /** Version written to disk, so an unchanged ghost is not rewritten every 30 s. */
-        int savedVersion = -1;
+        /** Exact published cells, which can differ from the most recent in-memory capture. */
+        SableGhostRegistry.ShipBake publishedBake;
         /** Ticks spent close to the player while Sable did not know the structure. */
         long goneTicks;
         /** Game time of the last scan that still had the structure. */
         long lastSeenTick;
-        int flushes;
-        long hullUntil;
         long lastBakeTick;
         double[] bakeVelocity;
         /** Sable still renders this structure itself right now. */
@@ -117,7 +151,6 @@ final class SableBaker {
         int notDrawingScans;
         /** Distance at which Sable last stopped drawing this structure (learned, used as a guard). */
         double sableCutoff = -1;
-        int minBX, minBY, minBZ, maxBX, maxBY, maxBZ;
 
         Tracked(final UUID id) {
             this.id = id;
@@ -148,7 +181,7 @@ final class SableBaker {
         if (currentEngine != engine || !java.util.Objects.equals(worldId, loadedWorldId)) {
             // Dimension change / world switch: the previous ghost table belongs to the old engine.
             persistGhosts();
-            TRACKED.clear();
+            clearTracking();
             engine = currentEngine;
             biomeId = -1;
             loadedWorldId = worldId;
@@ -189,11 +222,12 @@ final class SableBaker {
             }
             tracked.sableDrawing = false;
             tracked.present = false;
-            flushCache(tracked, !tracked.baked);
+            flushCache(tracked, !tracked.baked || tracked.swivel);
             SableGhostRegistry.of(engine).markRemoved(tracked.id);
-            Logger.info("[Voxy] Sable structure " + tracked.id + " left the client"
-                    + (tracked.cachedBake == null ? " (nothing was baked yet - no ghost)" : " - its LOD stays as a ghost"));
         }
+
+        tickAttachments(minecraft, byId, gameTime);
+        captureNewSwivel(byId, gameTime);
 
         if (gameTime - lastScanTick < interval) {
             return;
@@ -215,7 +249,6 @@ final class SableBaker {
             }
             final Tracked tracked = TRACKED.computeIfAbsent(id, Tracked::new);
             tracked.present = true;
-            tracked.missingScans = 0;
             tracked.lastSeenTick = gameTime;
 
             final Pose3dc pose;
@@ -240,7 +273,6 @@ final class SableBaker {
         }
 
         pruneProvenGoneGhosts(minecraft, interval);
-        auditGhosts(minecraft);
     }
 
     /**
@@ -296,6 +328,7 @@ final class SableBaker {
             if (tracked.goneTicks >= graceTicks) {
                 SableGhostRegistry.of(engine).dropShip(tracked.id);
                 SableGhostRenderer.drop(tracked.id);
+                dirtyGhostFile = true;
                 iterator.remove();
                 Logger.info("[Voxy] Sable LOD: ghost " + tracked.id + " is gone from where it was left ("
                         + (int) Math.sqrt(distanceSq) + " blocks away, chunk loaded, no Sable structure for "
@@ -349,6 +382,10 @@ final class SableBaker {
             tracked.sableDrawing = false;
             tracked.sableCutoff = Math.sqrt(distanceSq);
         }
+        if (tracked.swivel && tracked.offsetKnown) {
+            tracked.latestSwivelTransform = SableAttachments.plotTransform(pose, tracked.offsetX, tracked.offsetZ);
+            tracked.latestSwivelPose = poseArray(pose);
+        }
         syncPublication(tracked, minecraft, pose);
     }
 
@@ -398,12 +435,9 @@ final class SableBaker {
             SableGhostRegistry.of(engine).dropShip(tracked.id);
             SableGhostRenderer.drop(tracked.id);
             tracked.baked = false;
+            tracked.publishedBake = null;
+            dirtyGhostFile = true;
         }
-    }
-
-    /** Writes the cached bake into Voxy's world storage (idempotent until the next bake). */
-    private static void flushCache(final Tracked tracked) {
-        flushCache(tracked, false);
     }
 
     /** @param force write even when this cache version was already flushed */
@@ -413,11 +447,22 @@ final class SableBaker {
         }
         SableGhostRegistry.ShipBake bake = tracked.cachedBake;
         double[] pose = tracked.cachedPose;
+        if (tracked.swivelCells != null && tracked.latestSwivelTransform != null) {
+            var latest = SableAttachments.voxelize(tracked.swivelCells, tracked.latestSwivelTransform, resolveBiomeId(engine.getMapper()), engine.getMapper());
+            if (latest.cellCount() > 0) {
+                bake = latest;
+                tracked.cachedBake = latest;
+                if (tracked.latestSwivelPose != null) {
+                    pose = tracked.latestSwivelPose;
+                    tracked.cachedPose = pose;
+                }
+            }
+        }
         // The capture can be up to one bake interval old, which at flight speed is exactly the
         // "ten blocks of nothing" seen in game: Sable stops drawing, the ghost appears where the ship
         // was a moment ago. Extrapolate the capture along its last velocity so the ghost lands where
         // Sable last showed it.
-        final double[] shift = predictedShift(tracked);
+        final double[] shift = tracked.swivel ? null : predictedShift(tracked);
         if (shift != null) {
             bake = shiftBake(bake, shift);
             pose = new double[]{pose[0] + shift[0], pose[1] + shift[1], pose[2] + shift[2],
@@ -427,17 +472,9 @@ final class SableBaker {
         SableGhostRenderer.build(tracked.id, bake.cellsBySection(), engine.getMapper());
         tracked.flushedVersion = tracked.cacheVersion;
         tracked.baked = true;
+        tracked.publishedBake = bake;
         tracked.pose = pose;
-        tracked.flushes++;
-        if (tracked.flushes == 1 || tracked.flushes % 60 == 0) {
-            Logger.info("[Voxy] Sable LOD: ghost " + tracked.id + " written ("
-                    + bake.cellCount() + " cells, "
-                    + bake.cellsBySection().size() + " sections) at "
-                    + String.format(java.util.Locale.ROOT, "%.1f/%.1f/%.1f", pose[0], pose[1], pose[2])
-                    + (shift == null ? "" : String.format(java.util.Locale.ROOT, " (extrapolated %.1f/%.1f/%.1f)",
-                    shift[0], shift[1], shift[2]))
-                    + (tracked.present ? " [tracked]" : " [gone]"));
-        }
+        dirtyGhostFile = true;
     }
 
     /** Where the structure has moved since the last bake, or null when it is not moving. */
@@ -533,6 +570,209 @@ final class SableBaker {
     // Bake
     // ---------------------------------------------------------------------------------------------
 
+    private static void clearTracking() {
+        TRACKED.clear();
+        ATTACHMENTS.clear();
+        nextAttachmentScan = 0;
+        PENDING_SWIVELS.clear();
+        dirtyGhostFile = false;
+    }
+
+    private static void registerBearings(Tracked owner, List<BlockEntity> bearings) {
+        for (BlockEntity bearing : bearings) {
+            if (SableAttachments.isBearing(bearing, "SwivelBearingBlockEntity")
+                    && bearing instanceof BlockEntitySubLevelActor actor) {
+                try {
+                    var children = actor.sable$getConnectionDependencies();
+                    if (children == null) continue;
+                    for (SubLevel child : children) {
+                        if (!(child instanceof ClientSubLevel) || child.isRemoved() || child.getUniqueId() == null
+                                || owner.id.equals(child.getUniqueId())) continue;
+                        var tracked = TRACKED.computeIfAbsent(child.getUniqueId(), Tracked::new);
+                        if (!tracked.swivel) {
+                            tracked.swivel = true;
+                            PENDING_SWIVELS.add(tracked.id);
+                        }
+                    }
+                } catch (RuntimeException | LinkageError e) {
+                    SableAttachments.report(e);
+                }
+            }
+        }
+    }
+
+    private static void captureNewSwivel(Map<UUID, ClientSubLevel> live, long now) {
+        var iterator = PENDING_SWIVELS.iterator();
+        if (!iterator.hasNext()) return;
+        UUID id = iterator.next();
+        iterator.remove();
+        var child = live.get(id);
+        var tracked = TRACKED.get(id);
+        if (child == null || tracked == null || tracked.tooBig) return;
+        try {
+            if (bakeToCache(child, child.renderPose(), tracked)) {
+                tracked.nextForcedBake = now + 200;
+            }
+        } catch (RuntimeException | LinkageError e) {
+            SableAttachments.report(e);
+        }
+    }
+
+    private static int discoverAttachments(Iterable<? extends Entity> entities, ClientSubLevel expectedOwner, long now, int limit, boolean refresh) {
+        var type = SableAttachments.entityType();
+        if (type == null || engine == null) return 0;
+        int attempted = 0;
+        for (Entity entity : entities) {
+            if (!type.isInstance(entity) || entity.isRemoved()) continue;
+            var id = entity.getUUID();
+            var current = ATTACHMENTS.get(id);
+            if (current != null && current.entity == entity && (!refresh || now < current.nextSnapshot)) continue;
+            if (current == null && refresh) continue;
+            if (current == null && ATTACHMENTS.size() >= ATTACHMENT_LIMIT) continue;
+
+            var controller = SableAttachments.controller(entity);
+            var parent = SableAttachments.owner(entity, controller);
+            if (parent == null || parent.isRemoved() || parent.getUniqueId() == null
+                    || (expectedOwner != null && parent != expectedOwner)) continue;
+            Tracked owner = TRACKED.get(parent.getUniqueId());
+            if (owner == null || !owner.offsetKnown) continue;
+            if (attempted++ >= limit) return limit;
+
+            var cells = SableAttachments.snapshot(entity, engine.getMapper(), ATTACHMENT_BLOCK_LIMIT);
+            if (current != null) current.nextSnapshot = now + 40;
+            if (cells.isEmpty()) continue;
+            if (current != null && current.entity == entity && current.parent.equals(parent.getUniqueId())) {
+                current.cells = cells;
+                continue;
+            }
+            var attachment = new Attachment(parent.getUniqueId(), entity, controller, cells, now);
+            attachment.parentView = parent;
+            updateAttachmentPose(attachment, parent, owner, 1.0f);
+            if (attachment.transform == null) continue;
+            ATTACHMENTS.put(id, attachment);
+            dropAttachmentGhost(id);
+            if (controller != null && SableAttachments.isPropeller(entity)) {
+                dropAttachmentGhost(SableAttachments.oldRotorId(parent.getUniqueId(), controller));
+            }
+        }
+        return attempted;
+    }
+
+    private static void discoverPlotAttachments(ClientSubLevel parent, long now) {
+        if (SableAttachments.entityType() == null) return;
+        var min = parent.getPlot().getChunkMin();
+        var max = parent.getPlot().getChunkMax();
+        if (min == null || max == null) return;
+        var level = parent.getLevel();
+        var bounds = new net.minecraft.world.phys.AABB(min.getMinBlockX(), level.getMinBuildHeight(),
+                min.getMinBlockZ(), max.getMaxBlockX() + 1.0, level.getMaxBuildHeight(), max.getMaxBlockZ() + 1.0);
+        // Sable owns the entity storage for plots; the plot query covers entities outside the ordinary visible iterator.
+        try {
+            discoverAttachments(level.getEntitiesOfClass(SableAttachments.entityType(), bounds), parent, now, 2, false);
+        } catch (RuntimeException | LinkageError e) {
+            SableAttachments.report(e);
+        }
+    }
+
+    private static void dropAttachmentGhost(UUID id) {
+        Tracked previous = TRACKED.remove(id);
+        if (previous == null) return;
+        SableGhostRegistry.of(engine).dropShip(id);
+        SableGhostRenderer.drop(id);
+        dirtyGhostFile = true;
+    }
+
+    private static void updateAttachmentPose(Attachment attachment, ClientSubLevel parent, Tracked owner, float partialTick) {
+        var transform = SableAttachments.renderTransform(parent, attachment.entity, owner.offsetX, owner.offsetZ, partialTick);
+        if (transform != null) {
+            attachment.transform = transform;
+            attachment.lastOwnerPlot = SableAttachments.plotTransform(parent.renderPose(), owner.offsetX, owner.offsetZ);
+        }
+    }
+
+    static void sampleAttachmentFrame(float partialTick) {
+        for (Attachment attachment : ATTACHMENTS.values()) {
+            var parent = attachment.parentView;
+            var owner = TRACKED.get(attachment.parent);
+            if (owner == null || parent == null || parent.isRemoved() || attachment.entity.isRemoved()) continue;
+            updateAttachmentPose(attachment, parent, owner, partialTick);
+            attachment.sampledFrame = true;
+        }
+    }
+
+    private static void tickAttachments(Minecraft minecraft, Map<UUID, ClientSubLevel> live, long now) {
+        if (!live.isEmpty() && now >= nextAttachmentScan) {
+            nextAttachmentScan = now + 5;
+            var entities = minecraft.level.entitiesForRendering();
+            discoverAttachments(entities, null, now, 2, false);
+            if (!ATTACHMENTS.isEmpty()) discoverAttachments(entities, null, now, 1, true);
+        }
+        var iterator = ATTACHMENTS.values().iterator();
+        while (iterator.hasNext()) {
+            Attachment attachment = iterator.next();
+            var parent = live.get(attachment.parent);
+            var owner = TRACKED.get(attachment.parent);
+            if (attachment.entity.isRemoved() && SableAttachments.isDisassembled(attachment.entity)) {
+                iterator.remove();
+                continue;
+            }
+            if (parent != null && owner != null && !attachment.entity.isRemoved()) {
+                attachment.parentView = parent;
+                if (!attachment.sampledFrame) updateAttachmentPose(attachment, parent, owner, 1.0f);
+                attachment.sampledFrame = false;
+                attachment.missingTicks = 0;
+                continue;
+            }
+            if (parent != null && ++attachment.missingTicks < 6) continue;
+            BlockEntity controller = parent != null && attachment.controller != null
+                    ? parent.getLevel().getBlockEntity(attachment.controller) : null;
+            if (attachment.transform != null
+                    && (parent == null || owner == null || !owner.sableDrawing
+                    || (!SableAttachments.isStopped(controller) && !returnedToPlot(attachment, parent)))) {
+                publishAttachment(attachment);
+            }
+            iterator.remove();
+        }
+    }
+
+    private static boolean returnedToPlot(Attachment attachment, ClientSubLevel parent) {
+        if (attachment.lastOwnerPlot == null || Math.abs(attachment.lastOwnerPlot.determinant()) < 1e-8) return false;
+        var local = new Matrix4x3d(attachment.lastOwnerPlot).invert().mul(attachment.transform);
+        var point = new Vector3d();
+        var level = parent.getLevel();
+        var mapper = engine.getMapper();
+        int step = Math.max(1, attachment.cells.size() / 12);
+        int sampled = 0;
+        int returned = 0;
+        for (int i = 0; i < attachment.cells.size() && sampled < 12; i += step) {
+            var cell = attachment.cells.get(i);
+            var pos = cell.pos();
+            local.transformPosition(point.set(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5));
+            if (!point.isFinite()) continue;
+            var localPos = net.minecraft.core.BlockPos.containing(point.x, point.y, point.z);
+            if (dev.ryanhcode.sable.Sable.HELPER.getContaining(level, localPos) != parent) continue;
+            sampled++;
+            if (level.getBlockState(localPos).is(mapper.getBlockStateFromBlockId(cell.id()).getBlock())) returned++;
+        }
+        return sampled >= Math.min(3, attachment.cells.size()) && returned * 4 >= sampled * 3;
+    }
+
+    private static void publishAttachment(Attachment attachment) {
+        var mapper = engine.getMapper();
+        boolean propeller = SableAttachments.isPropeller(attachment.entity);
+        var transform = propeller ? SableAttachments.alignPropeller(attachment.transform,
+                SableAttachments.propellerAxis(attachment.entity)) : attachment.transform;
+        var bake = SableAttachments.voxelize(attachment.cells, transform, resolveBiomeId(mapper), mapper);
+        if (bake.cellCount() == 0) return;
+        var tracked = new Tracked(attachment.id);
+        tracked.cachedBake = bake;
+        tracked.cachedPose = new double[]{transform.m30(), transform.m31(), transform.m32(), 0, 0, 0, 1};
+        tracked.present = false;
+        tracked.sableDrawing = false;
+        TRACKED.put(attachment.id, tracked);
+        flushCache(tracked, true);
+    }
+
     private static boolean bakeToCache(final ClientSubLevel subLevel, final Pose3dc pose, final Tracked tracked) {
         final LevelPlot plot = subLevel.getPlot();
         if (plot == null) {
@@ -551,7 +791,6 @@ final class SableBaker {
         }
 
         final int maxBlocks = Math.max(1024, VoxyConfig.CONFIG.sableMaxBlocksPerShip);
-        final long start = System.nanoTime();
         final BakeCursor cursor = new BakeCursor(builder, mapper, biome, pose, tracked, maxBlocks);
 
         int chunksRead = 0;
@@ -642,34 +881,31 @@ final class SableBaker {
             return false;
         }
 
+        registerBearings(tracked, cursor.bearings);
+        discoverPlotAttachments(subLevel, subLevel.getLevel().getGameTime());
+        if (cursor.swivelCells != null) {
+            tracked.swivelCells = cursor.swivelCells;
+            tracked.latestSwivelTransform = SableAttachments.plotTransform(pose, tracked.offsetX, tracked.offsetZ);
+            tracked.latestSwivelPose = poseArray(pose);
+        }
         final SableGhostRegistry.ShipBake bake = builder.build();
+        double[] previousPose = tracked.cachedPose;
         tracked.cachedBake = bake;
         tracked.cachedPose = poseArray(pose);
-        tracked.minBX = cursor.minX;
-        tracked.minBY = cursor.minY;
-        tracked.minBZ = cursor.minZ;
-        tracked.maxBX = cursor.maxX;
-        tracked.maxBY = cursor.maxY;
-        tracked.maxBZ = cursor.maxZ;
-        if (tracked.cachedPose != null && tracked.lastBakeTick > 0) {
+        tracked.bakeVelocity = null;
+        if (previousPose != null && tracked.lastBakeTick > 0) {
             final long dt = Minecraft.getInstance().level == null ? 0
                     : Minecraft.getInstance().level.getGameTime() - tracked.lastBakeTick;
             if (dt > 0 && dt < 40) {
                 tracked.bakeVelocity = new double[]{
-                        (tracked.cachedPose[0] - pose.position().x()) / dt * 20.0,
-                        (tracked.cachedPose[1] - pose.position().y()) / dt * 20.0,
-                        (tracked.cachedPose[2] - pose.position().z()) / dt * 20.0};
+                        (pose.position().x() - previousPose[0]) / dt * 20.0,
+                        (pose.position().y() - previousPose[1]) / dt * 20.0,
+                        (pose.position().z() - previousPose[2]) / dt * 20.0};
             }
         }
         tracked.lastBakeTick = Minecraft.getInstance().level == null ? 0 : Minecraft.getInstance().level.getGameTime();
         tracked.cacheVersion++;
         tracked.bakes++;
-        if (tracked.bakes == 1 || tracked.bakes % 50 == 0) {
-            Logger.info("[Voxy] Sable LOD: baked " + blocks + " blocks of " + tracked.id
-                    + " into " + bake.cellsBySection().size() + " sections in "
-                    + ((System.nanoTime() - start) / 1_000_000) + " ms"
-                    + (tracked.baked ? " (live ghost)" : " (cached, ghost not shown yet)"));
-        }
         return true;
     }
 
@@ -723,7 +959,8 @@ final class SableBaker {
     }
 
     /** Shared mutable state for one structure bake, so the per-chunk work stays allocation free. */
-    private static final class BakeCursor {        final SableGhostRegistry.ShipBakeBuilder builder;
+    private static final class BakeCursor {
+        final SableGhostRegistry.ShipBakeBuilder builder;
         final Mapper mapper;
         final int biomeId;
         final Pose3dc pose;
@@ -732,6 +969,8 @@ final class SableBaker {
         int blocks;
         int sections;
         boolean overflow;
+        final List<BlockEntity> bearings = new ArrayList<>();
+        final List<SableAttachments.Cell> swivelCells;
         int minX = Integer.MAX_VALUE;
         int minY = Integer.MAX_VALUE;
         int minZ = Integer.MAX_VALUE;
@@ -753,6 +992,7 @@ final class SableBaker {
             this.pose = pose;
             this.tracked = tracked;
             this.maxBlocks = maxBlocks;
+            this.swivelCells = tracked.swivel ? new ArrayList<>() : null;
             this.posePos = new org.joml.Vector3d(pose.position());
             this.rotPoint = new org.joml.Vector3d(pose.rotationPoint());
             this.scale = new org.joml.Vector3d(pose.scale());
@@ -796,6 +1036,12 @@ final class SableBaker {
         final int minSection = chunk.getLevel().getMinSection();
         final int chunkBlockX = chunk.getPos().x << 4;
         final int chunkBlockZ = chunk.getPos().z << 4;
+        final var appearance = BlockEntityLodOverrides.collect(chunk);
+        for (var be : chunk.getBlockEntities().values()) {
+            if (!be.isRemoved() && SableAttachments.isBearing(be, "SwivelBearingBlockEntity")) {
+                cursor.bearings.add(be);
+            }
+        }
 
         for (int sectionIndex = 0; sectionIndex < sections.length; sectionIndex++) {
             final LevelChunkSection section = sections[sectionIndex];
@@ -803,7 +1049,9 @@ final class SableBaker {
                 continue;
             }
             cursor.sections++;
-            final int sectionY = (minSection + sectionIndex) << 4;
+            final int sectionCoord = minSection + sectionIndex;
+            final int sectionY = sectionCoord << 4;
+            final var overrides = appearance.get(sectionCoord);
             for (int y = 0; y < 16; y++) {
                 for (int z = 0; z < 16; z++) {
                     for (int x = 0; x < 16; x++) {
@@ -815,8 +1063,13 @@ final class SableBaker {
                             cursor.overflow = true;
                             return false;
                         }
-                        emitBlock(cursor, chunkBlockX + x, sectionY + y, chunkBlockZ + z,
-                                cursor.mapper.getIdForBlockState(state));
+                        int index = (y << 8) | (z << 4) | x;
+                        var dynamicAppearance = overrides == null ? null : overrides.get(index);
+                        int blockId = dynamicAppearance == null ? cursor.mapper.getIdForBlockState(state)
+                                : cursor.mapper.getIdForAppearance(dynamicAppearance);
+                        int bx = chunkBlockX + x, by = sectionY + y, bz = chunkBlockZ + z;
+                        if (cursor.swivelCells != null) cursor.swivelCells.add(new SableAttachments.Cell(new net.minecraft.core.BlockPos(bx, by, bz), blockId));
+                        emitBlock(cursor, bx, by, bz, blockId);
                     }
                 }
             }
@@ -990,49 +1243,6 @@ final class SableBaker {
                 pose.orientation().x(), pose.orientation().y(), pose.orientation().z(), pose.orientation().w()};
     }
 
-    private static long lastAuditTick = -1_000_000L;
-
-    /**
-     * Periodic self-audit: how much of each ghost is still in the LOD store, how far away it is and
-     * whether it sits below the terrain surface (a buried ghost can never be seen, no matter how
-     * well the bridge works). Logged once a minute so a report can be answered without commands.
-     */
-    private static void auditGhosts(final Minecraft minecraft) {
-        if (engine == null || minecraft.level == null) {
-            return;
-        }
-        final long now = minecraft.level.getGameTime();
-        if (now - lastAuditTick < 1200) {
-            return;
-        }
-        lastAuditTick = now;
-        for (final Tracked tracked : TRACKED.values()) {
-            if (tracked.cachedBake == null) {
-                continue;
-            }
-            final long present = SableGhostRegistry.of(engine).countCellsPresent(tracked.cachedBake.cellsBySection());
-            final double[] pose = tracked.cachedPose;
-            if (pose == null || minecraft.player == null) {
-                continue;
-            }
-            final int surface = minecraft.level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE,
-                    Mth.floor(pose[0]), Mth.floor(pose[2]));
-            final double distance = Math.sqrt(Math.pow(pose[0] - minecraft.player.getX(), 2)
-                    + Math.pow(pose[1] - minecraft.player.getY(), 2)
-                    + Math.pow(pose[2] - minecraft.player.getZ(), 2));
-            Logger.info("[Voxy] Sable LOD: audit " + tracked.id + (tracked.present ? " [tracked]" : " [ghost]")
-                    + " cells=" + present + "/" + tracked.cachedBake.cellCount()
-                    + " sections=" + tracked.cachedBake.cellsBySection().size()
-                    + " dist=" + (int) distance
-                    + " y=" + String.format(java.util.Locale.ROOT, "%.0f", pose[1])
-                    + " surface=" + surface
-                    + (pose[1] < surface - 2 ? " BURIED" : ""));
-        }
-    }
-
-    /** Bounds of one captured ghost, for the diagnostic overlay. */
-    record GhostBox(boolean ghost, int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {}
-
     /** Whether the bridge's own hull should be drawn for this ghost right now. */
     static boolean hullVisible(final UUID id) {
         if (!VoxyConfig.CONFIG.sableGhostHull) {
@@ -1067,169 +1277,11 @@ final class SableBaker {
         return true;
     }
 
-    static List<GhostBox> ghostBoxes() {
-        final List<GhostBox> out = new java.util.ArrayList<>();
-        for (final Tracked tracked : TRACKED.values()) {
-            if (tracked.cachedBake == null || tracked.maxBX < tracked.minBX) {
-                continue;
-            }
-            out.add(new GhostBox(!tracked.present, tracked.minBX, tracked.minBY, tracked.minBZ,
-                    tracked.maxBX, tracked.maxBY, tracked.maxBZ));
-        }
-        return out;
-    }
-
-    /** Write-path probe: how many of each structure's cells are really in Voxy's store right now. */
-    static void appendProbe(final List<String> out) {
-        if (engine == null) {
-            out.add("probe: no Voxy engine for this level");
-            return;
-        }
-        if (TRACKED.isEmpty()) {
-            out.add("probe: nothing tracked yet (no Sable structure has been seen)");
-            return;
-        }
-        final Minecraft minecraft = Minecraft.getInstance();
-        for (final Tracked tracked : TRACKED.values()) {
-            final double[] pose = tracked.cachedPose;
-            final double distance = (pose == null || minecraft.player == null) ? -1 : Math.sqrt(
-                    (pose[0] - minecraft.player.getX()) * (pose[0] - minecraft.player.getX())
-                            + (pose[1] - minecraft.player.getY()) * (pose[1] - minecraft.player.getY())
-                            + (pose[2] - minecraft.player.getZ()) * (pose[2] - minecraft.player.getZ()));
-            final String where = distance < 0 ? "" : String.format(java.util.Locale.ROOT, ", dist=%.0f", distance);
-            if (tracked.cachedBake == null) {
-                out.add("  " + tracked.id + ": never captured (bakes=" + tracked.bakes + where + ")");
-                continue;
-            }
-            final String state;
-            if (tracked.present && !tracked.baked) {
-                state = "suppressed near field (Sable draws it; " + tracked.cachedBake.cellCount()
-                        + " cells cached, nothing written)";
-            } else if (!tracked.baked) {
-                state = "cached, waiting for the hand-over (versions=" + tracked.cacheVersion + "/" + tracked.flushedVersion + ")";
-            } else {
-                final long present = SableGhostRegistry.of(engine).countCellsPresent(tracked.cachedBake.cellsBySection());
-                state = present + "/" + tracked.cachedBake.cellCount() + " cells in the LOD store"
-                        + (present == 0 ? "  <-- written earlier but no longer there" : "");
-            }
-            out.add("  " + tracked.id + (tracked.present ? " [tracked]" : " [ghost]")
-                    + ": " + state
-                    + ", sections=" + tracked.cachedBake.cellsBySection().size()
-                    + ", versions=" + tracked.cacheVersion + "/" + tracked.flushedVersion
-                    + where);
-        }
-    }
     static void appendStatus(final List<String> out) {
-        out.add("bakes: " + bakeCount + ", avg " + String.format(java.util.Locale.ROOT, "%.2f", bakeCount == 0 ? 0.0 : bakeNanos / 1.0e6 / bakeCount)
-                + " ms, max " + String.format(java.util.Locale.ROOT, "%.2f", bakeMaxNanos / 1.0e6) + " ms");
-        out.add("tracked structures: " + TRACKED.size() + " (client side)");
+        out.add("Client structures: " + TRACKED.size() + ", live Create attachments: " + ATTACHMENTS.size());
         if (engine != null) {
             out.addAll(SableGhostRegistry.of(engine).describe());
         }
-    }
-
-    /**
-     * Dumps everything needed to tell why a structure is or is not baking: the pose, Sable's own
-     * world-space bounds, the plot chunk range, which coordinate space was chosen and the last
-     * validation error.
-     */
-    static void appendDebug(final List<String> out) {
-        final Minecraft minecraft = Minecraft.getInstance();
-        if (minecraft.level == null) {
-            out.add("debug: no level loaded");
-            return;
-        }
-        final ClientSubLevelContainer container;
-        try {
-            container = SubLevelContainer.getContainer(minecraft.level);
-        } catch (final Throwable t) {
-            out.add("debug: Sable container unavailable (" + t + ")");
-            return;
-        }
-        if (container == null) {
-            out.add("debug: Sable has no container for this level");
-            return;
-        }
-        final List<? extends SubLevel> subLevels = container == null ? List.of() : container.getAllSubLevels();
-        out.add("debug: client sub-levels = " + subLevels.size()
-                + ", engine = " + (engine == null ? "none" : "ok")
-                + ", distance override chunks = " + VoxyConfig.CONFIG.sableBakeMinChunks);
-        final java.util.ArrayList<ClientSubLevel> nearest = new java.util.ArrayList<>();
-        for (final SubLevel raw : subLevels) {
-            if (raw instanceof ClientSubLevel client) {
-                nearest.add(client);
-            }
-        }
-        nearest.sort(java.util.Comparator.comparingDouble(s -> minDistanceSq(minecraft, s)));
-        for (int i = 0; i < Math.min(5, nearest.size()); i++) {
-            final ClientSubLevel subLevel = nearest.get(i);
-            final Tracked tracked = TRACKED.get(subLevel.getUniqueId());
-            final Pose3dc pose = subLevel.renderPose();
-            final BoundingBox3dc bounds = subLevel.boundingBox();
-            final LevelPlot plot = subLevel.getPlot();
-            final StringBuilder line = new StringBuilder("  ").append(subLevel.getUniqueId());
-            line.append(" dist=").append(String.format(java.util.Locale.ROOT, "%.0f", Math.sqrt(minDistanceSq(minecraft, subLevel))));
-            if (pose != null) {
-                line.append(" pose=").append(String.format(java.util.Locale.ROOT, "%.1f/%.1f/%.1f",
-                        pose.position().x(), pose.position().y(), pose.position().z()));
-            } else {
-                line.append(" pose=null");
-            }
-            if (bounds != null) {
-                line.append(" bbox=").append(String.format(java.util.Locale.ROOT, "%.0f..%.0f/%.0f..%.0f/%.0f..%.0f",
-                        bounds.minX(), bounds.maxX(), bounds.minY(), bounds.maxY(), bounds.minZ(), bounds.maxZ()));
-            }
-            if (plot != null) {
-                final ChunkPos min = plot.getChunkMin();
-                final ChunkPos max = plot.getChunkMax();
-                line.append(" plotChunks=").append(min).append("..").append(max);
-                try {
-                    line.append(" loaded=").append(plot.getLoadedChunks().size());
-                } catch (final Throwable ignored) {
-                }
-            }
-            if (tracked != null) {
-                line.append(" baked=").append(tracked.baked)
-                        .append(" present=").append(tracked.present)
-                        .append(" cached=").append(tracked.cachedBake != null
-                                ? tracked.cachedBake.cellCount() + " cells"
-                                : "none")
-                        .append(" versions=").append(tracked.cacheVersion).append("/").append(tracked.flushedVersion)
-                        .append(" offset=").append(String.format(java.util.Locale.ROOT, "%.0f/%.0f", tracked.offsetX, tracked.offsetZ))
-                        .append(" bakes=").append(tracked.bakes);
-                if (tracked.offsetFailures > 0) {
-                    line.append(" offsetFailures=").append(tracked.offsetFailures)
-                            .append(" lastError=").append(String.format(java.util.Locale.ROOT, "%.1f", tracked.lastError));
-                }
-            } else {
-                line.append(" (not tracked yet)");
-            }
-            out.add(line.toString());
-        }
-
-        // Ghosts: structures Sable no longer sends, but whose bake is still in the LOD store.
-        int ghosts = 0;
-        for (final Tracked tracked : TRACKED.values()) {
-            if (tracked.present || ghosts++ >= 5) {
-                continue;
-            }
-            out.add("  ghost " + tracked.id
-                    + " cached=" + (tracked.cachedBake != null ? tracked.cachedBake.cellCount() + " cells" : "none")
-                    + " versions=" + tracked.cacheVersion + "/" + tracked.flushedVersion
-                    + " bakes=" + tracked.bakes
-                    + (tracked.cachedBake == null ? "  <-- nothing was captured before it left" : ""));
-        }
-    }
-
-    private static double minDistanceSq(final Minecraft minecraft, final SubLevel subLevel) {
-        if (minecraft.player == null) {
-            return Double.MAX_VALUE;
-        }
-        final Pose3dc pose = subLevel.logicalPose();
-        final double dx = pose.position().x() - minecraft.player.getX();
-        final double dy = pose.position().y() - minecraft.player.getY();
-        final double dz = pose.position().z() - minecraft.player.getZ();
-        return dx * dx + dy * dy + dz * dz;
     }
 
     static int clearGhosts() {
@@ -1239,66 +1291,24 @@ final class SableBaker {
         }
         for (final Tracked tracked : TRACKED.values()) {
             tracked.baked = false;
+            tracked.publishedBake = null;
             tracked.flushedVersion = tracked.cacheVersion;
         }
         SableGhostRenderer.clear();
+        dirtyGhostFile = true;
         return sections;
     }
 
     static void forceRebake() {
-        for (final Tracked tracked : TRACKED.values()) {
-            tracked.baked = false;
-            tracked.pose = null;
+        for (Tracked tracked : TRACKED.values()) {
+            if (!tracked.present) continue;
             tracked.tooBig = false;
             tracked.offsetFailures = 0;
-            tracked.cachedBake = null;
-            tracked.cachedPose = null;
-            tracked.flushedVersion = -1;
+            tracked.nextForcedBake = 0;
         }
         lastScanTick = -1_000_000L;
-    }
-
-    /**
-     * Bakes every structure the client currently knows, ignoring the distance gate - a diagnostic
-     * that separates "the bake pipeline is broken" from "the structure was simply too close to be
-     * baked". Returns the number of structures baked.
-     */
-    static int forceBakeNow() {
-        final Minecraft minecraft = Minecraft.getInstance();
-        if (minecraft.level == null || engine == null) {
-            return 0;
-        }
-        final ClientSubLevelContainer container;
-        try {
-            container = SubLevelContainer.getContainer(minecraft.level);
-        } catch (final Throwable t) {
-            return 0;
-        }
-        if (container == null) {
-            return 0;
-        }
-        int baked = 0;
-        for (final SubLevel raw : container.getAllSubLevels()) {
-            if (!(raw instanceof ClientSubLevel subLevel) || subLevel.isRemoved()) {
-                continue;
-            }
-            final UUID id = subLevel.getUniqueId();
-            if (id == null) {
-                continue;
-            }
-            final Tracked tracked = TRACKED.computeIfAbsent(id, Tracked::new);
-            try {
-                final Pose3dc pose = subLevel.renderPose();
-                if (pose != null && bakeToCache(subLevel, pose, tracked)) {
-                    flushCache(tracked);
-                    baked++;
-                }
-            } catch (final Throwable t) {
-                Logger.error("[Voxy] Sable LOD: forced bake of " + id + " failed", t);
-            }
-        }
-        Logger.info("[Voxy] Sable LOD: forced bake of " + baked + " structure(s)");
-        return baked;
+        nextAttachmentScan = 0;
+        for (Attachment attachment : ATTACHMENTS.values()) attachment.nextSnapshot = 0;
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1333,18 +1343,7 @@ final class SableBaker {
             return;
         }
         lastPersistTick = now;
-        if (hasPersistableGhosts()) {
-            persistGhosts();
-        }
-    }
-
-    private static boolean hasPersistableGhosts() {
-        for (final Tracked tracked : TRACKED.values()) {
-            if (tracked.cachedBake != null && tracked.baked) {
-                return true;
-            }
-        }
-        return false;
+        if (dirtyGhostFile) persistGhosts();
     }
 
     /** Writes every live ghost's captured cells to {@code <gameDir>/voxysable/ghosts-<world>.nbt}. */
@@ -1352,10 +1351,7 @@ final class SableBaker {
         if (engine == null || loadedWorldId == null || !VoxyConfig.CONFIG.sableGhostPersist) {
             return;
         }
-        if (!hasPersistableGhosts()) {
-            return;
-        }
-        long start = System.nanoTime();
+        if (!dirtyGhostFile) return;
         try {
             final CompoundTag root = new CompoundTag();
             root.putInt("format", GHOST_FORMAT);
@@ -1364,18 +1360,14 @@ final class SableBaker {
             long cellsWritten = 0;
             int written = 0;
             for (final Tracked tracked : TRACKED.values()) {
-                if (tracked.cachedBake == null || !tracked.baked
-                        || tracked.flushedVersion != tracked.cacheVersion
-                        || tracked.savedVersion == tracked.flushedVersion) {
-                    continue;
-                }
-                if (written >= MAX_PERSIST_SHIPS || cellsWritten > MAX_PERSIST_CELLS) {
+                if (!tracked.baked || tracked.publishedBake == null) continue;
+                if (written >= MAX_PERSIST_SHIPS || cellsWritten + tracked.publishedBake.cellCount() > MAX_PERSIST_CELLS) {
                     Logger.warn("[Voxy] Sable LOD: ghost persist budget reached, the rest only lasts this session");
                     break;
                 }
                 final CompoundTag ship = new CompoundTag();
                 ship.putUUID("id", tracked.id);
-                final double[] pose = tracked.cachedPose == null ? new double[7] : tracked.cachedPose;
+                final double[] pose = tracked.pose;
                 ship.putDouble("x", pose[0]);
                 ship.putDouble("y", pose[1]);
                 ship.putDouble("z", pose[2]);
@@ -1384,7 +1376,7 @@ final class SableBaker {
                 ship.putDouble("qz", pose.length > 5 ? pose[5] : 0.0);
                 ship.putDouble("qw", pose.length > 6 ? pose[6] : 1.0);
                 final ListTag sections = new ListTag();
-                for (final Map.Entry<Long, Long2LongOpenHashMap> entry : tracked.cachedBake.cellsBySection().entrySet()) {
+                for (final Map.Entry<Long, Long2LongOpenHashMap> entry : tracked.publishedBake.cellsBySection().entrySet()) {
                     final Long2LongOpenHashMap cells = entry.getValue();
                     if (cells.isEmpty()) {
                         continue;
@@ -1406,57 +1398,28 @@ final class SableBaker {
                 }
                 ship.put("sections", sections);
                 ships.add(ship);
-                tracked.savedVersion = tracked.flushedVersion;
                 written++;
-            }
-            if (written == 0) {
-                return;
             }
             root.put("ships", ships);
             final Path file = ghostsFile(loadedWorldId);
             Files.createDirectories(file.getParent());
-            try (OutputStream out = Files.newOutputStream(file)) {
-                NbtIo.writeCompressed(root, out);
+            final Path temporary = Files.createTempFile(file.getParent(), "ghosts-", ".tmp");
+            try {
+                try (OutputStream out = Files.newOutputStream(temporary)) {
+                    NbtIo.writeCompressed(root, out);
+                }
+                try {
+                    Files.move(temporary, file, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                } catch (java.nio.file.AtomicMoveNotSupportedException ignored) {
+                    Files.move(temporary, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                }
+                dirtyGhostFile = false;
+            } finally {
+                Files.deleteIfExists(temporary);
             }
-            Logger.info("[Voxy] Sable LOD: saved " + written + " ghost structure(s), " + cellsWritten
-                    + " cells in " + ((System.nanoTime() - start) / 1_000_000) + " ms -> " + file.getFileName());
         } catch (final Throwable t) {
             Logger.error("[Voxy] Sable LOD: failed to save ghosts", t);
-        }
-    }
-
-    /** Restores previously saved ghosts of this world into the LOD store. */
-    /** Recomputes the block bounds of a capture (restored ghosts never ran a bake cursor). */
-    private static void updateBounds(final Tracked tracked, final SableGhostRegistry.ShipBake bake) {
-        int minX = Integer.MAX_VALUE;
-        int minY = Integer.MAX_VALUE;
-        int minZ = Integer.MAX_VALUE;
-        int maxX = Integer.MIN_VALUE;
-        int maxY = Integer.MIN_VALUE;
-        int maxZ = Integer.MIN_VALUE;
-        for (final java.util.Map.Entry<Long, it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap> section
-                : bake.cellsBySection().entrySet()) {
-            final long key = section.getKey();
-            final int sx = sign21((int) (key & 0x1FFFFF)) * 16;
-            final int sy = sign21((int) ((key >> 42) & 0x1FFFFF)) * 16;
-            final int sz = sign21((int) ((key >> 21) & 0x1FFFFF)) * 16;
-            for (final Long cell : section.getValue().keySet()) {
-                final int index = (int) (long) cell;
-                minX = Math.min(minX, sx + (index & 15));
-                minZ = Math.min(minZ, sz + ((index >> 4) & 15));
-                minY = Math.min(minY, sy + ((index >> 8) & 15));
-                maxX = Math.max(maxX, sx + (index & 15));
-                maxZ = Math.max(maxZ, sz + ((index >> 4) & 15));
-                maxY = Math.max(maxY, sy + ((index >> 8) & 15));
-            }
-        }
-        if (minX <= maxX) {
-            tracked.minBX = minX;
-            tracked.minBY = minY;
-            tracked.minBZ = minZ;
-            tracked.maxBX = maxX;
-            tracked.maxBY = maxY;
-            tracked.maxBZ = maxZ;
         }
     }
 
@@ -1469,14 +1432,16 @@ final class SableBaker {
             return;
         }
         try (InputStream in = Files.newInputStream(file)) {
-            final CompoundTag root = NbtIo.readCompressed(in, NbtAccounter.unlimitedHeap());
+            final CompoundTag root = NbtIo.readCompressed(in, NbtAccounter.create(64L * 1024 * 1024));
             if (root.getInt("format") != GHOST_FORMAT) {
                 Logger.warn("[Voxy] Sable LOD: ignoring saved ghosts, format " + root.getInt("format") + " is not " + GHOST_FORMAT);
                 return;
             }
+            if (!worldId.equals(root.getString("world"))) return;
             final ListTag ships = root.getList("ships", Tag.TAG_COMPOUND);
-            int restored = 0;
-            for (int i = 0; i < ships.size(); i++) {
+            final int maxBlockId = engine.getMapper().getBlockStateCount();
+            long restoredCells = 0;
+            for (int i = 0; i < Math.min(ships.size(), MAX_PERSIST_SHIPS) && restoredCells < MAX_PERSIST_CELLS; i++) {
                 final CompoundTag ship = ships.getCompound(i);
                 final UUID id;
                 try {
@@ -1487,6 +1452,7 @@ final class SableBaker {
                 final double[] pose = new double[]{
                         ship.getDouble("x"), ship.getDouble("y"), ship.getDouble("z"),
                         ship.getDouble("qx"), ship.getDouble("qy"), ship.getDouble("qz"), ship.getDouble("qw")};
+                if (!java.util.Arrays.stream(pose).allMatch(Double::isFinite) || TRACKED.containsKey(id)) continue;
                 final Map<Long, Long2LongOpenHashMap> cellsBySection = new HashMap<>();
                 long count = 0;
                 final ListTag sections = ship.getList("sections", Tag.TAG_COMPOUND);
@@ -1494,36 +1460,40 @@ final class SableBaker {
                     final CompoundTag section = sections.getCompound(j);
                     final int[] indices = section.getIntArray("i");
                     final long[] ids = section.getLongArray("v");
-                    if (indices.length == 0 || indices.length != ids.length) {
+                    if (indices.length == 0 || indices.length > 4096 || indices.length != ids.length) {
                         continue;
                     }
                     final Long2LongOpenHashMap cells = new Long2LongOpenHashMap(indices.length);
                     for (int k = 0; k < indices.length; k++) {
-                        cells.put(indices[k], ids[k]);
+                        int blockId = Mapper.getBlockId(ids[k]);
+                        if (indices[k] >= 0 && indices[k] < 4096 && blockId > 0 && blockId < maxBlockId) {
+                            cells.put(indices[k], ids[k] & ~SableGhostRegistry.GHOST_VOXEL_BIT);
+                        }
                     }
-                    cellsBySection.put(section.getLong("k"), cells);
-                    count += indices.length;
+                    if (cells.isEmpty()) continue;
+                    long key = section.getLong("k");
+                    if (cellsBySection.containsKey(key)) continue;
+                    if (count + cells.size() > MAX_PERSIST_CELLS - restoredCells) break;
+                    cellsBySection.put(key, cells);
+                    count += cells.size();
                 }
                 if (cellsBySection.isEmpty()) {
                     continue;
                 }
+                restoredCells += count;
                 final SableGhostRegistry.ShipBake bake = new SableGhostRegistry.ShipBake(cellsBySection, count);
                 SableGhostRegistry.of(engine).setShipBlocks(id, bake, pose, false);
                 SableGhostRenderer.build(id, bake.cellsBySection(), engine.getMapper());
                 final Tracked tracked = TRACKED.computeIfAbsent(id, Tracked::new);
                 tracked.cachedBake = bake;
-                updateBounds(tracked, bake);
                 tracked.cachedPose = pose;
                 tracked.cacheVersion++;
                 tracked.flushedVersion = tracked.cacheVersion;
-                tracked.savedVersion = tracked.flushedVersion;
+                tracked.publishedBake = bake;
+                tracked.pose = pose;
                 tracked.baked = true;
                 tracked.present = false;
-                restored++;
                 tracked.sableDrawing = false;
-            }
-            if (restored > 0) {
-                Logger.info("[Voxy] Sable LOD: restored " + restored + " ghost structure(s) from " + file.getFileName());
             }
         } catch (final Throwable t) {
             Logger.error("[Voxy] Sable LOD: failed to read saved ghosts", t);
@@ -1534,7 +1504,7 @@ final class SableBaker {
         SableGhostRenderer.clear();
         persistGhosts();
         SableServerRange.restore();
-        TRACKED.clear();
+        clearTracking();
         engine = null;
         biomeId = -1;
         loadedWorldId = null;

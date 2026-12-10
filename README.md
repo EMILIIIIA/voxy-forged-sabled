@@ -1,189 +1,68 @@
-# Voxy NeoForge 1.21.1
+# Voxy Forged Sabled
 
-> **Unofficial NeoForge port** of the Voxy mod
+Voxy Forged Sabled 是面向 **Minecraft 1.21.1 / NeoForge** 的 Voxy 分支。它为 Sable 物理结构和附在上面的 Create 装配体生成 Voxy LOD。客户端收到结构后会缓存外观；结构离开 Sable 的渲染或追踪范围时，Voxy 可以继续绘制最后一份快照。
 
-![Distant voxel LOD terrain rendered smoothly to the horizon](screenshots/withfixcurve.png)
+## 兼容性
 
-## Special Thanks
+| 组件 | 要求 |
+| --- | --- |
+| Minecraft | 1.21.1 |
+| Java | 21 |
+| NeoForge | 21.1.219 或更高的 1.21.1 版本；实测实例使用 21.1.265 |
+| Sodium | NeoForge 版 0.8 或更高兼容版本 |
+| Forgified Fabric API | 对应 1.21.1 的 NeoForge 版本 |
+| Sable | 可选；物理结构 LOD 使用 Sable 2.0.6 验证 |
+| Create、Copycats+、Aeronautics、Iris | 按需要安装；无需全部安装 |
 
-**All credit for Voxy goes to [MCRcortex](https://github.com/MCRcortex)**, the original author and creator of this incredible LOD rendering mod.
+## 安装与升级
 
-- **Original Repository:** [MCRcortex/voxy](https://github.com/MCRcortex/voxy)
-- **Original Author:** [MCRcortex](https://github.com/MCRcortex)
-- **Fog and Iris fixes** ported from [NHblock-Johnsnow/neo-voxy](https://github.com/NHblock-Johnsnow/neo-voxy), a NeoForge Voxy fork built on this one.
+1. 退出游戏，备份现有的 Voxy JAR。
+2. 将运行用的 `voxy-1.1.2.jar` 放进实例的 `mods`，同一个实例只保留一个 Voxy JAR。
+3. 进世界后靠近要记录的飞机，等 Sable 同步船体及移动部件，再飞远观察交接。
 
-This repository is a community port to NeoForge 1.21.1, created because the original author has indicated they will not be backporting to this version. We are deeply grateful for MCRcortex's work on Voxy.
+从旧版升级时，已冻结的历史快照会继续使用当时保存的几何。回到结构附近重新抓拍，新快照就会使用当前的模型和材质规则。
 
-## License Notice
+## 远景支持
 
-The original Voxy mod is licensed under **All Rights Reserved** by MCRcortex. This port is provided for personal use. Please respect the original author's licensing terms.
+- **Sable 船体和物理子结构**在模拟距离与客户端渲染距离之间也可以交给 Voxy。普通地形保留其近景遮挡规则，遮挡船体的真实方块仍会遮住船体 LOD。
+- **Create 移动装配体**通过共同的装配实体接口读取方块。机械轴承、起重机、滑轮等部件可在客户端收到装配实体并能定位到所属 Sable 结构时生成快照。
+- **Aeronautics 螺旋桨**保留实际桨叶方块，在静态 LOD 中对齐到最近的方块朝向。其他装配体通常保留抓拍时的角度，并按体素网格近似。
+- **Create 流体管道**根据开口方向烘焙连接件。Create、Copycats+ 和 Simulated Copycats 的伪装方块用原始模型和保存的材质烘焙。
 
----
+LOD 快照是静态的。极远处会简化薄片和小型部件；流体动画、实体附件和依赖实时渲染器的特效可能没有对应的 LOD。Iris 视距内接管需要能访问当前场景的深度纹理。
 
-## About
+## 配置和命令
 
-**Voxy** is a Level-of-Detail (LOD) rendering mod for Minecraft that extends your view distance far beyond vanilla limits by rendering distant terrain at lower detail levels.
+配置文件位于实例的 `config/voxy-config.json`。
 
-## Sable physics structures at LOD distance (optional)
+| 配置项 | 默认值 | 用途 |
+| --- | --- | --- |
+| `sable_compat` | `true` | 启用 Sable 快照捕获和交接 |
+| `sable_ghost_persist` | `true` | 将已发布的快照保存到实例的 `voxysable/` |
+| `sable_ghost_hull` | `false` | 启用可选的纯色外壳补位 |
+| `sable_server_range_blocks` | `0` | 保持 Sable 原来的同步距离；正值仅影响集成服务器，会增加结构加载开销 |
+| `sable_ghost_prune_ticks` | `0` | 禁用基于客户端缺失状态的自动清理 |
 
-With [Sable](https://modrinth.com/mod/sable) installed, Voxy can bake its physics sub-levels (airships,
-contraptions) into the LOD store and draw them far past the vanilla view distance:
+- `/voxy sable status` 查看桥接和快照状态。
+- `/voxy sable rebake` 请求重抓当前加载的结构。
+- `/voxy sable save` 立即保存待写入的快照。
+- `/voxy sable clear` 清掉当前世界的远景快照。
+- `/voxy sable on` 和 `/voxy sable off` 控制捕获。要撤掉已经写入的快照，请先执行 `clear`。
 
-- **Far rendering.** While the client still knows a structure it is continuously voxelised in memory (through
-  Sable's own render pose, so rotation is kept). Once it is past the client render distance - or Sable stops
-  sending it - that capture is written into Voxy's world storage as ordinary LOD data and rendered from there.
-- **No popping at the horizon.** Sable deletes a client-side sub-level the moment the player leaves the client
-  render distance, so the bake that matters is the one taken *before* it goes: that capture becomes the
-  *ghost* and stays in the LOD store, so a ship you just flew past does not vanish behind you.
-- **Terrain keeps streaming underneath.** Every terrain section Voxy ingests re-applies the ghost voxels and
-  remembers the terrain underneath them, so walking up to a ghost does not punch holes in the world, and
-  dropping the ghost puts the real terrain back.
-- **No double drawing.** Capturing is free of side effects: nothing is written to the world while the structure
-  is still inside the render distance and drawn by Sable (`sableBakeMinChunks`).
+快照记录的是客户端曾收到的数据。想记录一艘从未同步过的船，需要先进入它的 Sable 同步范围。
 
-Commands:
+## 从源码构建
 
-| Command | Effect |
-|:--|:--|
-| `/voxy sable` | status: tracked structures, ghost sections, write and terrain-merge counters |
-| `/voxy sable on` / `off` | enable/disable the bridge (stored as `sableCompat`) |
-| `/voxy sable clear` | delete every ghost and restore the terrain underneath |
-| `/voxy sable rebake` | force a re-bake on the next scan |
-| `/voxy sable bake` | diagnostic: bake every known structure once, ignoring the distance gate |
-| `/voxy sable save` | write the captured ghosts of this world to disk now |
-| `/voxy sable debug` | per-structure dump: pose, bounds, plot chunk range, chosen coordinate space, validation error |
+使用 Java 21 和仓库里的 Gradle Wrapper。
 
-Config keys in `config/voxy-config.json`:
-
-| Key | Default | Meaning |
-|:--|:--|:--|
-| `sableCompat` | `true` | master switch for the bridge |
-| `sableBakeMinChunks` | `0` | `0` = automatic (client render distance + 1); closer structures are drawn by Sable |
-| `sableBakeMaxChunks` | `0` | `0` = no upper bound; beyond this the previous ghost stands in |
-| `sableBakeIntervalTicks` | `20` | how often poses are checked / structures re-baked |
-| `sableMaxBakesPerScan` | `2` | bake budget per scan, so a big fleet cannot stall the client |
-| `sableMaxBlocksPerShip` | `200000` | structures above this are skipped with a warning |
-| `sableServerRangeBlocks` | `0` | integrated server only: raise Sable's `sub_level_tracking_range` to at least this many blocks while a world is open (in memory only, restored on exit) |
-| `sableGhostPersist` | `true` | keep captured ghosts across world reloads (`voxysable/ghosts-<world>.nbt`), so a ship Sable unloaded is still drawn after a restart |
-| `sableGhostPruneBlocks` | `96` | within this distance an unknown ghost may be pruned (`0` = derive from Sable's tracking range) |
-| `sableGhostPruneTicks` | `0` | pruning is opt-in: set e.g. `600` to drop a ghost that has been absent for 30 s while its chunk is loaded, `0` = never prune |
-| `sableGhostHull` | `true` | draw the bridge's own flat-coloured hull while Sable reports no visible sections for a structure (fills the band before Voxy takes over); `false` = Voxy-only |
-
-How far a ghost can be baked depends on what the client actually receives: Sable only syncs sub-levels
-inside its `sub_level_tracking_range` (server side, `config/sable-common.toml`, default `320` blocks). Raise
-that (and, on a dedicated server, keep the client and server configuration in sync) to feed the LOD farther
-out - or set `sableServerRangeBlocks` on a singleplayer/LAN world and let Voxy raise it for you while you
-play. Note that Sable's costs grow with the range: more structures stay loaded, keep simulating physics and
-keep using network bandwidth.
-
-## Screenshots
-
-This port includes rendering fixes on top of the base NeoForge port. Each is toggleable in-game for comparison.
-
-### LOD colour matching (`/voxy colorfix`)
-
-Distant LOD terrain is tuned to match the brightness of the vanilla chunks it borders, instead of reading too dark or too light at the seam.
-
-| Without fix | With fix |
-|:---:|:---:|
-| ![LOD without the colour fix](screenshots/wihtoutfixcolor.png) | ![LOD with the colour fix](screenshots/withfixcolor.png) |
-
-### Seamless world curvature (`/voxy curvefix`)
-
-Optional planet curvature now begins exactly at the vanilla render-distance edge and continues the flat terrain smoothly — no hard cut into the near chunks, and no snapping as you move.
-
-| Without fix | With fix |
-|:---:|:---:|
-| ![World curve without the fix, cutting into flat terrain](screenshots/withoutfixcurve.png) | ![World curve with the fix, seamless](screenshots/withfixcurve.png) |
-
-## Why This Port?
-
-You might wonder: "Why not just use the Fabric version with [Sinytra Connector](https://github.com/Sinytra/Connector)?"
-
-| Aspect | Native NeoForge Port (this repo) | Sinytra Connector |
-|--------|----------------------------------|-------------------|
-| **Performance** | No translation overhead | Runtime translation layer |
-| **Mod Integration** | Native NeoForge API calls | Fabric API emulation via FFAPI |
-| **Maintenance** | Must track upstream Voxy changes | Just drop in Fabric jar |
-| **Stability** | Tested against NeoForge directly | May have edge cases from translation |
-| **Dependencies** | Forgified Fabric API | Connector + Forgified Fabric API |
-
-**Bottom line:** For a performance-critical LOD mod like Voxy, eliminating the translation layer overhead is worthwhile. If you prioritize simplicity and don't mind potential overhead, Sinytra Connector is a valid alternative.
-
-## Status
-
-**1.1.0** - Stable. Built and tested against the modern Sodium 0.8 backport for 1.21.1. See [CHANGELOG.md](CHANGELOG.md).
-
-### Working Features
-- LOD terrain rendering beyond vanilla render distance
-- Smooth transitions between LOD and vanilla chunks (no see-through gap when chunks hand off to LOD)
-- LOD colour/brightness matching, tunable live with `/voxy colorfix`
-- Optional seamless world curvature, tunable live with `/voxy curvefix`
-- Consistent water surface height across LOD levels
-- LOD fog that follows the game's real fog (and Better Fog, when installed)
-- Background distant generation on singleplayer/LAN worlds (`/voxy distantgen status|pause|resume|reset`)
-- Iris shaderpacks that ship Voxy support (`voxy.json`), e.g. Complementary, BSL, Photon
-- Block model baking for all render types (solid, cutout, cutout_mipped, translucent)
-- Delayed chunk unloading to prevent pop-out effects
-
-### Current Limitations
-- Requires Sodium 0.8.12-beta.2 (NeoForge version) — the modern Sodium 0.8 backport for MC 1.21.1
-- Some optional integrations not yet ported (Nvidium, Vivecraft)
-- The in-game Voxy page inside Sodium's video settings is not available (Sodium 0.8 rewrote that API); configure Voxy via the Mods config menu instead
-- Debug screen integration disabled (MC 1.21.1 API changes)
-
-## Requirements
-
-### Required Dependencies
-
-| Dependency | Version | Link |
-|------------|---------|------|
-| Minecraft | 1.21.1 | - |
-| NeoForge | 21.1.219+ | [NeoForge](https://neoforged.net/) |
-| Sodium | mc1.21.1-0.8.12-beta.2-neoforge | [Modrinth](https://modrinth.com/mod/sodium/version/mc1.21.1-0.8.12-beta.2-neoforge) |
-| Forgified Fabric API | 0.116.7+2.2.0+1.21.1 | [Modrinth](https://modrinth.com/mod/forgified-fabric-api/version/0.116.7+2.2.0+1.21.1) |
-
-### Recommended Dependencies
-
-| Dependency | Purpose | Link |
-|------------|---------|------|
-| Reese's Sodium Options | Better settings UI for Sodium + Voxy config access | [Modrinth](https://modrinth.com/mod/reeses-sodium-options) |
-| Lithium | General performance improvements | [Modrinth](https://modrinth.com/mod/lithium) |
-
-## Installation
-
-> **Note:** Due to Voxy's ARR (All Rights Reserved) license, compiled JARs are not distributed. You must build from source.
-
-1. Install NeoForge for Minecraft 1.21.1
-2. Install required dependencies (see above)
-3. Build Voxy from source (see below)
-4. Place the built JAR in your `mods` folder
-
-## Building from Source
-
-You need **JDK 21** (for example [Temurin 21](https://adoptium.net/temurin/releases/?version=21)) and an internet connection. Nothing else: the Gradle wrapper downloads Gradle itself, and Python is optional (it only runs extra validation scripts, which are skipped without it).
-
-```bash
-git clone https://github.com/falling-colud/voxy-forged.git
-cd voxy-forged
-./gradlew build
+```powershell
+.\gradlew.bat build
 ```
 
-On Windows, run `.\gradlew.bat build` instead (Command Prompt or PowerShell).
+Linux 或 macOS 使用 `./gradlew build`。产物位于 `build/libs/voxy-1.1.2.jar`。Sable API 参考 JAR 用于编译；运行时由玩家自己的模组实例提供。
 
-The built JAR is `build/libs/voxy-<version>.jar`. The first build takes a few minutes while NeoForge sets up Minecraft; later builds take seconds.
+反馈渲染问题时，请附上 Minecraft、NeoForge、Sable、Create 和 Iris 版本、模拟距离、渲染距离以及相关日志。若启用光影，请注明光影包名称。
 
-## Contributing
+## 致谢与许可
 
-For development guidelines, see [CLAUDE.md](CLAUDE.md).
-
-### Validation Scripts
-
-The `scripts/` directory contains build validation tools used in CI.
-
-## Links
-
-- **Original Voxy:** [github.com/MCRcortex/voxy](https://github.com/MCRcortex/voxy)
-- **This Port:** [github.com/falling-colud/voxy-forged](https://github.com/falling-colud/voxy-forged)
-- **NeoForge base port:** [github.com/j-shelfwood/voxy-neoforge](https://github.com/j-shelfwood/voxy-neoforge)
-- **Sinytra Connector (alternative):** [github.com/Sinytra/Connector](https://github.com/Sinytra/Connector)
+本项目基于 MCRcortex 的 Voxy 和 falling-colud 的 Voxy Forged 移植。Voxy 的原始许可见 [LICENSE.md](LICENSE.md)；Sable、Create 及其他兼容模组的代码和资产遵循各自的许可。
