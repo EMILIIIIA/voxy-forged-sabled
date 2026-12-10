@@ -432,10 +432,12 @@ final class SableBaker {
 
     /** @param force write even when the cache was already flushed for this version */
     private static void flushCache(final Tracked tracked, final boolean force) {
+
         if (!force && !tracked.cacheIsFresh()) {
             return;
         }
         SableGhostRegistry.ShipBake bake = tracked.cachedBake;
+        logGhostComposition(tracked, bake);
         double[] pose = tracked.cachedPose;
         // The capture can be up to one bake interval old, which at flight speed is exactly the
         // "ten blocks of nothing" seen in game: Sable stops drawing, the ghost appears where the ship
@@ -1157,6 +1159,45 @@ final class SableBaker {
      * watch state has to be sampled on these keys.
      */
     /** Recomputes the block bounds of a capture (restored ghosts have no bake cursor to do it). */
+    /**
+     * Dumps what a ghost is actually made of: the ship cells only, not the terrain around them. Which
+     * blocks win the level-0 mesh is the difference between "the LOD shows the ship" and "the LOD shows
+     * the ground the ship stands on".
+     */
+    private static void logGhostComposition(final Tracked tracked, final SableGhostRegistry.ShipBake bake) {
+        try {
+            final it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap counts = new it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap();
+            for (final it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap cells : bake.cellsBySection().values()) {
+                for (final it.unimi.dsi.fastutil.longs.Long2LongMap.Entry entry : cells.long2LongEntrySet()) {
+                    final int blockId = Mapper.getBlockId(entry.getLongValue());
+                    if (blockId != 0) {
+                        counts.addTo(blockId, 1);
+                    }
+                }
+            }
+            final java.util.List<it.unimi.dsi.fastutil.ints.Int2IntMap.Entry> list =
+                    new java.util.ArrayList<>(counts.int2IntEntrySet());
+            list.sort((a, b2) -> Integer.compare(b2.getIntValue(), a.getIntValue()));
+            final StringBuilder sb = new StringBuilder("[Voxy] Sable ghost composition " + tracked.id + ": ");
+            int shown = 0;
+            for (final it.unimi.dsi.fastutil.ints.Int2IntMap.Entry entry : list) {
+                if (shown++ >= 10) {
+                    break;
+                }
+                String name = "?";
+                try {
+                    final var state = engine.getMapper().getBlockStateFromBlockId(entry.getIntKey());
+                    name = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
+                } catch (final Throwable ignored) {
+                }
+                sb.append(name).append("=").append(entry.getIntValue()).append(" ");
+            }
+            Logger.info(sb.toString());
+        } catch (final Throwable t) {
+            Logger.warn("[Voxy] Sable ghost composition failed", t);
+        }
+    }
+
     private static void updateBounds(final Tracked tracked, final SableGhostRegistry.ShipBake bake) {
         int minX = Integer.MAX_VALUE;
         int minY = Integer.MAX_VALUE;
