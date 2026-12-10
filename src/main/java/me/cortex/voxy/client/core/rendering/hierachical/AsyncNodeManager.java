@@ -239,6 +239,14 @@ public class AsyncNodeManager {
             workDone += work;
         }
 
+        {
+            Long dump;
+            while ((dump = this.chainDumpQueue.poll()) != null) {
+                this.manager.dumpChain(dump);
+                workDone++;
+            }
+        }
+
         do {
             var job = this.childUpdateQueue.poll();
             if (job == null)

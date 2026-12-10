@@ -1275,6 +1275,24 @@ final class SableBaker {
             vrs.forceSableNode(key);
         }
         NEXT_FRAME_ADDS.clear();
+        // Periodic self-heal: the very first request can be lost while the renderer is still starting
+        // up, and a ghost that missed its node never renders until the ring happens to reach it.
+        if (now - lastNodeSweepTick >= 100) {
+            lastNodeSweepTick = now;
+            for (final Tracked tracked : TRACKED.values()) {
+                if (tracked.cachedBake == null || !tracked.baked) {
+                    continue;
+                }
+                requestNodesNow(tracked);
+                int dumped = 0;
+                for (final Long l0 : lvl0Keys(tracked)) {
+                    if (dumped++ >= 4) {
+                        break;
+                    }
+                    vrs.dumpSableChain(l0);
+                }
+            }
+        }
     }
 
     /**
