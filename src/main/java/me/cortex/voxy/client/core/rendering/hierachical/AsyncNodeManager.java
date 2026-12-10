@@ -73,6 +73,8 @@ public class AsyncNodeManager {
     private final AtomicInteger workCounter = new AtomicInteger();
     /** Positions whose node chain should be dumped by the worker thread (diagnostics). */
     private final java.util.Queue<Long> chainDumpQueue = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    /** Raw (pos, mask) child-existence changes, computed by the bridge itself. */
+    private final java.util.Queue<long[]> rawChildChanges = new java.util.concurrent.ConcurrentLinkedQueue<>();
 
     @SuppressWarnings("FieldMayBeFinal")
     private volatile SyncResults results = null, resultCache1 = new SyncResults(), resultCache2 = new SyncResults();
@@ -243,6 +245,13 @@ public class AsyncNodeManager {
             Long dump;
             while ((dump = this.chainDumpQueue.poll()) != null) {
                 this.manager.dumpChain(dump);
+                workDone++;
+            }
+        }
+        {
+            long[] raw;
+            while ((raw = this.rawChildChanges.poll()) != null) {
+                this.manager.processChildChange(raw[0], (byte) raw[1]);
                 workDone++;
             }
         }
@@ -691,6 +700,15 @@ public class AsyncNodeManager {
     public long missedChildChanges() {
         return NodeManager.MISSED_CHILD_CHANGES.get();
     }
+    /**
+     * Pushes a child-existence mask computed by the caller, instead of the one stored in the section.
+     * Needed when the engine's own emptiness bits are stale (data restored from disk, for example).
+     */
+    public void forceChildChangeRaw(final long pos, final int mask) {
+        this.rawChildChanges.add(new long[]{pos, mask});
+        this.addWork();
+    }
+
 
     /** Asks the worker to dump the node chain leading to this level-0 section. */
     public void dumpChain(final long lvl0Pos) {

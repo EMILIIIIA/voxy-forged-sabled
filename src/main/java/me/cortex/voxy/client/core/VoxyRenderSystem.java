@@ -551,6 +551,11 @@ public class VoxyRenderSystem {
         return this.nodeManager.watchState(pos);
     }
 
+    /** Pushes a child-existence mask the bridge computed itself (for stale engine masks). */
+    public void forceSableChildChangeRaw(final long pos, final int mask) {
+        this.nodeManager.forceChildChangeRaw(pos, mask);
+    }
+
     /** Worker thread: dumps the node chain from the top-level node down to this level-0 section. */
     public void dumpSableChain(final long lvl0Pos) {
         this.nodeManager.dumpChain(lvl0Pos);

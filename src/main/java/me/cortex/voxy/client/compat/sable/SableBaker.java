@@ -1193,6 +1193,43 @@ final class SableBaker {
         }
     }
 
+    /**
+     * Pushes the child-existence bits for the ghost itself, one level at a time. The engine's own masks
+     * can be stale (data restored from disk), and a top-level request that is told "no children" is
+     * finished as an empty leaf - the ghost then has no node chain to be rendered from at all.
+     */
+    private static void pushGhostMasks(final me.cortex.voxy.client.core.VoxyRenderSystem vrs, final Tracked tracked) {
+        final java.util.Map<Long, Integer> masks = new java.util.HashMap<>();
+        for (final Long l0 : lvl0Keys(tracked)) {
+            final int x = sign21((int) (l0 & 0x1FFFFF));
+            final int y = sign21((int) ((l0 >> 42) & 0x1FFFFF));
+            final int z = sign21((int) ((l0 >> 21) & 0x1FFFFF));
+            for (int lvl = 1; lvl <= me.cortex.voxy.common.world.WorldEngine.MAX_LOD_LAYER; lvl++) {
+                final int shift = lvl - 1;
+                final int bit = ((x >> shift) & 1) | (((y >> shift) & 1) << 2) | (((z >> shift) & 1) << 1);
+                final long key = me.cortex.voxy.common.world.WorldEngine.getWorldSectionId(lvl,
+                        x >> lvl, y >> lvl, z >> lvl);
+                masks.merge(key, 1 << bit, (a, b) -> a | b);
+            }
+        }
+        for (final java.util.Map.Entry<Long, Integer> entry : masks.entrySet()) {
+            int mask = entry.getValue();
+            try {
+                final long key = entry.getKey();
+                final int lvl = me.cortex.voxy.common.world.WorldEngine.getLevel(key);
+                final var section = engine.acquire(lvl, me.cortex.voxy.common.world.WorldEngine.getX(key),
+                        me.cortex.voxy.common.world.WorldEngine.getY(key), me.cortex.voxy.common.world.WorldEngine.getZ(key));
+                try {
+                    mask |= section.getNonEmptyChildren() & 0xFF;
+                } finally {
+                    section.release();
+                }
+            } catch (final Throwable ignored) {
+            }
+            vrs.forceSableChildChangeRaw(entry.getKey(), mask);
+        }
+    }
+
     private static java.util.List<Long> lvl0Keys(final Tracked tracked) {
         final java.util.List<Long> keys = new java.util.ArrayList<>();
         if (tracked.maxBX < tracked.minBX) {
