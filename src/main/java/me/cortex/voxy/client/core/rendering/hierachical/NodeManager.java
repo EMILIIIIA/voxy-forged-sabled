@@ -30,10 +30,6 @@ import static me.cortex.voxy.common.world.WorldEngine.UPDATE_TYPE_BLOCK_BIT;
 
 
 public class NodeManager {
-    /** Child-existence changes that arrived for a position the node tree does not know. */
-    public static final java.util.concurrent.atomic.AtomicLong MISSED_CHILD_CHANGES = new java.util.concurrent.atomic.AtomicLong();
-    /** Top-level nodes that were re-inserted (rebuilt) because they already existed. */
-    public static final java.util.concurrent.atomic.AtomicLong TOP_LEVEL_REFRESHES = new java.util.concurrent.atomic.AtomicLong();
     private static final boolean VERIFY_NODE_MANAGER_OPERATIONS = true;//VoxyCommon.isVerificationFlagOn("nodeManager");
     //Assumptions:
     // all nodes have children (i.e. all nodes have at least one child existence bit set at all times)
@@ -58,33 +54,6 @@ public class NodeManager {
 
 
 
-
-    /** Worker-thread diagnostic: walks the node chain from the top-level node down to a level-0 section. */
-    public void dumpChain(long lvl0Pos) {
-        if (this.activeSectionMap.get(lvl0Pos) == -1) {
-            Logger.info("[Voxy] Sable chain: " + WorldEngine.pprintPos(lvl0Pos)
-                    + " is NOT in the node tree at level 0");
-        }
-        final int x = WorldEngine.getX(lvl0Pos);
-        final int y = WorldEngine.getY(lvl0Pos);
-        final int z = WorldEngine.getZ(lvl0Pos);
-        for (int lvl = WorldEngine.MAX_LOD_LAYER; lvl >= 0; lvl--) {
-            final long pos = WorldEngine.getWorldSectionId(lvl, x >> lvl, y >> lvl, z >> lvl);
-            final int nodeId = this.activeSectionMap.get(pos);
-            if (nodeId == -1) {
-                Logger.info("[Voxy] Sable chain: " + WorldEngine.pprintPos(pos) + " MISSING node");
-                continue;
-            }
-            final int type = nodeId & NODE_TYPE_MSK;
-            final String kind = type == NODE_TYPE_REQUEST ? "request"
-                    : type == NODE_TYPE_INNER ? "inner" : "leaf";
-            final int id = nodeId & NODE_ID_MSK;
-            final String extra = type == NODE_TYPE_REQUEST ? ""
-                    : " children=0x" + Integer.toHexString(this.nodeData.getNodeChildExistence(id) & 0xFF)
-                    + " geometry=" + this.nodeData.getNodeGeometry(id);
-            Logger.info("[Voxy] Sable chain: " + WorldEngine.pprintPos(pos) + " " + kind + extra);
-        }
-    }
 
 
 
@@ -179,15 +148,12 @@ public class NodeManager {
             throw new IllegalStateException("BAD POS !! YOU DID SOMETHING VERY BAD");
         }
         if (this.activeSectionMap.containsKey(pos)) {
-            // Rebuild instead of ignoring: a node built before the data existed keeps its
-            // cached children forever otherwise (a Sable ghost written into it never shows).
-            if (TOP_LEVEL_REFRESHES.getAndIncrement() < 5) {
-                Logger.info("Refreshing top level node " + WorldEngine.pprintPos(pos));
-            }
-            this.removeTopLevelNode(pos);
+            Logger.error("Tried inserting top level pos " + WorldEngine.pprintPos(pos) + " but it was in active map, discarding!");
+            return;
         }
-        final var request = new SingleNodeRequest(pos);
-        final int id = this.singleRequests.put(request);
+
+        var request = new SingleNodeRequest(pos);
+        int id = this.singleRequests.put(request);
         this.watcher.watch(pos, WorldEngine.DEFAULT_UPDATE_FLAGS);
         this.activeSectionMap.put(pos, id|NODE_TYPE_REQUEST|REQUEST_TYPE_SINGLE);
         this.topLevelNodes.add(pos);
@@ -335,9 +301,7 @@ public class NodeManager {
     public void processChildChange(long pos, byte childExistence) {
         int nodeId = this.activeSectionMap.get(pos);
         if (nodeId == -1) {
-            if (MISSED_CHILD_CHANGES.getAndIncrement() < 5) {
-                Logger.warn("Got child change for pos " + WorldEngine.pprintPos(pos) + " but it was not in active map, ignoring!");
-            }
+            Logger.warn("Got child change for pos " + WorldEngine.pprintPos(pos) + " but it was not in active map, ignoring!");
             return;
         }
 

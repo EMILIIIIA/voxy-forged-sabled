@@ -67,15 +67,10 @@ public class AsyncNodeManager {
     private final BasicAsyncGeometryManager geometryManager;
     private final IGeometryData geometryData;
     private final SectionUpdateRouter router;
-    private final RenderGenerationService renderService;
 
     private final GeometryCache geometryCache = new GeometryCache(1L<<32);
 
     private final AtomicInteger workCounter = new AtomicInteger();
-    /** Positions whose node chain should be dumped by the worker thread (diagnostics). */
-    private final java.util.Queue<Long> chainDumpQueue = new java.util.concurrent.ConcurrentLinkedQueue<>();
-    /** Raw (pos, mask) child-existence changes, computed by the bridge itself. */
-    private final java.util.Queue<long[]> rawChildChanges = new java.util.concurrent.ConcurrentLinkedQueue<>();
 
     @SuppressWarnings("FieldMayBeFinal")
     private volatile SyncResults results = null, resultCache1 = new SyncResults(), resultCache2 = new SyncResults();
@@ -121,8 +116,6 @@ public class AsyncNodeManager {
             }
         }, renderService::enqueueTask, this::submitChildChange);
         renderService.setResultConsumer(this::submitGeometryResult);
-
-        this.renderService = renderService;
 
         this.manager = new NodeManager(maxNodeCount, this.geometryManager, this.router);
 
@@ -242,21 +235,6 @@ public class AsyncNodeManager {
             }
 
             workDone += work;
-        }
-
-        {
-            Long dump;
-            while ((dump = this.chainDumpQueue.poll()) != null) {
-                this.manager.dumpChain(dump);
-                workDone++;
-            }
-        }
-        {
-            long[] raw;
-            while ((raw = this.rawChildChanges.poll()) != null) {
-                this.manager.processChildChange(raw[0], (byte) raw[1]);
-                workDone++;
-            }
         }
 
         do {
@@ -667,11 +645,6 @@ public class AsyncNodeManager {
     }
 
     private void submitGeometryResult(BuiltSection geometry) {
-        if (me.cortex.voxy.common.compat.sable.SableGhostRegistry.INTERESTING.contains(geometry.position)) {
-            me.cortex.voxy.common.Logger.info("[Voxy] Sable ghost geometry result: "
-                    + me.cortex.voxy.common.world.WorldEngine.pprintPos(geometry.position)
-                    + " empty=" + geometry.isEmpty());
-        }
         if (!this.running) {
             geometry.free();
             return;
@@ -683,91 +656,6 @@ public class AsyncNodeManager {
     public void submitRemoveBatch(MemoryBuffer batch) {//Only called from render thread
         this.removeBatchQueue.add(batch);
         this.addWork();
-    }
-
-    // Mirror of the top-level nodes this manager was asked about, so callers can avoid re-adding a
-    // node that already exists (insertTopLevelNode logs an error for those).
-    private final it.unimi.dsi.fastutil.longs.LongOpenHashSet knownTopLevels = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
-
-    /**
-     * Feeds a child-existence change straight into the node tree, bypassing the router's watch check.
-     * Needed for sections that were empty when the node was built: the router drops their events
-     * because they were never watched, so the node has to be told about them explicitly.
-     */
-    public void forceChildChange(final WorldSection section) {
-        this.submitChildChange(section);
-    }
-
-    /** Which update types the router is currently watching for this section (0 = not watched). */
-    /** How many child-existence changes arrived for positions the node tree does not know. */
-    public long missedChildChanges() {
-        return NodeManager.MISSED_CHILD_CHANGES.get();
-    }
-    /**
-     * Pushes a child-existence mask computed by the caller, instead of the one stored in the section.
-     * Needed when the engine's own emptiness bits are stale (data restored from disk, for example).
-     */
-    public void forceChildChangeRaw(final long pos, final int mask) {
-        this.rawChildChanges.add(new long[]{pos, mask});
-        this.addWork();
-    }
-
-    /** Asks the mesh service for this section directly (used to complete a stuck node request). */
-    public void enqueueSableBake(final long pos) {
-        this.renderService.enqueueTask(pos);
-    }
-
-
-    /** Asks the worker to dump the node chain leading to this level-0 section. */
-    public void dumpChain(final long lvl0Pos) {
-        this.chainDumpQueue.add(lvl0Pos);
-        this.addWork();
-    }
-
-    public int watchState(final long pos) {
-        return this.router.get(pos);
-    }
-
-    /** True when this node was already added (and not removed since). Render thread only. */
-    public boolean isTopLevelKnown(final long section) {
-        final long stamp = this.tlnLock.readLock();
-        try {
-            return this.knownTopLevels.contains(section);
-        } finally {
-            this.tlnLock.unlockRead(stamp);
-        }
-    }
-
-    /**
-     * Adds a top-level node unless it is already known, so a freshly written section can be rendered
-     * straight away instead of waiting for the player to move far enough for the ring to reach it.
-     */
-    public void ensureTopLevel(final long section) {
-        if (!this.isTopLevelKnown(section)) {
-            this.addTopLevel(section);
-        }
-    }
-
-    /** Queues an insert even when the node is already known, which makes the worker rebuild it. */
-    public void forceAddTopLevel(final long section) {
-        if (!this.running) {
-            return;
-        }
-        final long stamp = this.tlnLock.writeLock();
-        try {
-            int state = 0;
-            if (!this.tlnRem.remove(section)) {
-                state += this.tlnAdd.add(section) ? 1 : 0;
-            } else {
-                state -= 1;
-            }
-            this.knownTopLevels.add(section);
-            if (state != 0 && this.workCounter.getAndAdd(state) == 0) {
-                LockSupport.unpark(this.thread);
-            }
-        } finally {
-            this.tlnLock.unlockWrite(stamp);
-        }
     }
 
     public void addTopLevel(long section) {//Only called from render thread
@@ -784,7 +672,6 @@ public class AsyncNodeManager {
                 LockSupport.unpark(this.thread);
             }
         }
-        this.knownTopLevels.add(section);
         this.tlnLock.unlockWrite(stamp);
     }
 
@@ -802,7 +689,6 @@ public class AsyncNodeManager {
                 LockSupport.unpark(this.thread);
             }
         }
-        this.knownTopLevels.remove(section);
         this.tlnLock.unlockWrite(stamp);
     }
 

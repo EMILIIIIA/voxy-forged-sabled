@@ -72,18 +72,11 @@ final class SableBaker {
     private static WorldEngine engine;
     private static int biomeId = -1;
     private static long lastScanTick = -1_000_000L;
-    private static long lastNodeSweepTick;
     private static int cursor;
     private static boolean warnedNoPlot;
     private static String loadedWorldId;
     private static long lastPersistTick = -1_000_000L;
     private static long bakeNanos;
-    /** Top-level node keys that must exist in the renderer for a freshly written ghost. */
-    private static final java.util.Queue<Long> PENDING_NODES = new java.util.concurrent.ConcurrentLinkedQueue<>();
-    /** Nodes removed this frame, re-added on the next one (remove+add in one frame cancels out). */
-    private static final java.util.Queue<Long> NEXT_FRAME_ADDS = new java.util.concurrent.ConcurrentLinkedQueue<>();
-    /** Per-ghost summary of how many of its sections Voxy actually watches (filled on the render thread). */
-    private static final Map<UUID, String> WATCH_SUMMARY = new java.util.concurrent.ConcurrentHashMap<>();
     private static long bakeMaxNanos;
     private static int bakeCount;
 
@@ -120,10 +113,6 @@ final class SableBaker {
         int flushes;
         long hullUntil;
         long lastBakeTick;
-        long lastNodeRequestTick;
-        long lastForcedChildTick;
-        int remeshAttempts;
-        long lastRemeshTick;
         double[] bakeVelocity;
         /** Sable still renders this structure itself right now. */
         boolean sableDrawing = true;
@@ -203,11 +192,11 @@ final class SableBaker {
             if (!tracked.present) {
                 continue;
             }
-            flushCache(tracked, !tracked.baked);
+            flushCache(tracked);
             SableGhostRegistry.of(engine).markRemoved(tracked.id);
             if (!tracked.baked && tracked.cachedBake != null) {
-                // It was published once but then dropped (near field, or Sable briefly drew it):
-                // put it back, otherwise the ship is invisible until it is re-captured.
+                // It was published once but dropped (near field): put it back, otherwise the ship
+                // stays invisible until it is captured again.
                 flushCache(tracked, true);
             }
             tracked.sableDrawing = false;
@@ -374,7 +363,7 @@ final class SableBaker {
             tracked.sableCutoff = Math.sqrt(distanceSq);
         }
         if (!tracked.sableDrawing && tracked.cachedBake != null && distanceSq > 48.0 * 48.0) {
-            flushCache(tracked, !tracked.baked);
+            flushCache(tracked);
         }
     }
 
@@ -430,14 +419,12 @@ final class SableBaker {
         flushCache(tracked, false);
     }
 
-    /** @param force write even when the cache was already flushed for this version */
+    /** @param force write even when this cache version was already flushed */
     private static void flushCache(final Tracked tracked, final boolean force) {
-
         if (!force && !tracked.cacheIsFresh()) {
             return;
         }
         SableGhostRegistry.ShipBake bake = tracked.cachedBake;
-        logGhostComposition(tracked, bake);
         double[] pose = tracked.cachedPose;
         // The capture can be up to one bake interval old, which at flight speed is exactly the
         // "ten blocks of nothing" seen in game: Sable stops drawing, the ghost appears where the ship
@@ -451,17 +438,6 @@ final class SableBaker {
         }
         SableGhostRegistry.of(engine).setShipBlocks(tracked.id, bake, pose, tracked.present);
         SableGhostRenderer.build(tracked.id, bake.cellsBySection(), engine.getMapper());
-        requestNodes(tracked);
-        tracked.remeshAttempts = 0;
-        if (tracked.maxBX >= tracked.minBX && pose != null) {
-            final double cx = (tracked.minBX + tracked.maxBX) * 0.5;
-            final double cz = (tracked.minBZ + tracked.maxBZ) * 0.5;
-            final double off = Math.sqrt((cx - pose[0]) * (cx - pose[0]) + (cz - pose[2]) * (cz - pose[2]));
-            if (off > 48.0) {
-                Logger.warn("[Voxy] Sable LOD: ghost " + tracked.id + " is " + (int) off
-                        + " blocks away from its pose - the capture or its transform is wrong");
-            }
-        }
         tracked.flushedVersion = tracked.cacheVersion;
         tracked.baked = true;
         tracked.pose = pose;
@@ -1107,10 +1083,7 @@ final class SableBaker {
         // The hull only exists for the band between "Sable stopped drawing" and "Voxy starts
         // drawing" (the vanilla render distance). Outside the band one of the two owns the ship:
         // inside, Sable draws the real thing; beyond, Voxy draws the LOD ghost.
-        final int configuredMax = VoxyConfig.CONFIG.sableGhostHullMaxBlocks;
-        final double lodStart = configuredMax > 0
-                ? configuredMax
-                : Math.max(32.0, minecraft.options.getEffectiveRenderDistance() * 16.0 + 16.0);
+        final double lodStart = Math.max(32.0, minecraft.options.getEffectiveRenderDistance() * 16.0 - 8.0);
         if (distance >= lodStart) {
             return false;
         }
@@ -1136,459 +1109,6 @@ final class SableBaker {
     }
 
     /** Write-path probe: how many of each structure's cells are really in Voxy's store right now. */
-    /** Asks the renderer to own every top-level node the ghost touches (render thread drains these). */
-    /** Same as requestNodes but without the rate limit; returns how many keys were queued. */
-    private static int requestNodesNow(final Tracked tracked) {
-        if (tracked.maxBX < tracked.minBX) {
-            return 0;
-        }
-        int count = 0;
-        for (int x = tracked.minBX >> 9; x <= tracked.maxBX >> 9; x++) {
-            for (int y = tracked.minBY >> 9; y <= tracked.maxBY >> 9; y++) {
-                for (int z = tracked.minBZ >> 9; z <= tracked.maxBZ >> 9; z++) {
-                    PENDING_NODES.add(me.cortex.voxy.common.world.WorldEngine.getWorldSectionId(4, x, y, z));
-                    count++;
-                }
-            }
-        }
-        return count;
-    }
-
-    /**
-     * The renderer watches 32-block level-0 sections, not the 16-block sectors the bake uses, so the
-     * watch state has to be sampled on these keys.
-     */
-    /** Recomputes the block bounds of a capture (restored ghosts have no bake cursor to do it). */
-    /**
-     * Dumps what a ghost is actually made of: the ship cells only, not the terrain around them. Which
-     * blocks win the level-0 mesh is the difference between "the LOD shows the ship" and "the LOD shows
-     * the ground the ship stands on".
-     */
-    private static void logGhostComposition(final Tracked tracked, final SableGhostRegistry.ShipBake bake) {
-        try {
-            final it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap counts = new it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap();
-            for (final it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap cells : bake.cellsBySection().values()) {
-                for (final it.unimi.dsi.fastutil.longs.Long2LongMap.Entry entry : cells.long2LongEntrySet()) {
-                    final int blockId = Mapper.getBlockId(entry.getLongValue());
-                    if (blockId != 0) {
-                        counts.addTo(blockId, 1);
-                    }
-                }
-            }
-            final java.util.List<it.unimi.dsi.fastutil.ints.Int2IntMap.Entry> list =
-                    new java.util.ArrayList<>(counts.int2IntEntrySet());
-            list.sort((a, b2) -> Integer.compare(b2.getIntValue(), a.getIntValue()));
-            final StringBuilder sb = new StringBuilder("[Voxy] Sable ghost composition " + tracked.id + ": ");
-            int shown = 0;
-            for (final it.unimi.dsi.fastutil.ints.Int2IntMap.Entry entry : list) {
-                if (shown++ >= 10) {
-                    break;
-                }
-                String name = "?";
-                try {
-                    final var state = engine.getMapper().getBlockStateFromBlockId(entry.getIntKey());
-                    name = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
-                } catch (final Throwable ignored) {
-                }
-                sb.append(name).append("=").append(entry.getIntValue()).append(" ");
-            }
-            Logger.info(sb.toString());
-        } catch (final Throwable t) {
-            Logger.warn("[Voxy] Sable ghost composition failed", t);
-        }
-    }
-
-    private static void updateBounds(final Tracked tracked, final SableGhostRegistry.ShipBake bake) {
-        int minX = Integer.MAX_VALUE;
-        int minY = Integer.MAX_VALUE;
-        int minZ = Integer.MAX_VALUE;
-        int maxX = Integer.MIN_VALUE;
-        int maxY = Integer.MIN_VALUE;
-        int maxZ = Integer.MIN_VALUE;
-        for (final java.util.Map.Entry<Long, it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap> section
-                : bake.cellsBySection().entrySet()) {
-            final long key = section.getKey();
-            final int sx = sign21((int) (key & 0x1FFFFF)) * 16;
-            final int sy = sign21((int) ((key >> 42) & 0x1FFFFF)) * 16;
-            final int sz = sign21((int) ((key >> 21) & 0x1FFFFF)) * 16;
-            for (final Long cell : section.getValue().keySet()) {
-                final int index = (int) (long) cell;
-                final int wx = sx + (index & 15);
-                final int wz = sz + ((index >> 4) & 15);
-                final int wy = sy + ((index >> 8) & 15);
-                minX = Math.min(minX, wx);
-                minY = Math.min(minY, wy);
-                minZ = Math.min(minZ, wz);
-                maxX = Math.max(maxX, wx);
-                maxY = Math.max(maxY, wy);
-                maxZ = Math.max(maxZ, wz);
-            }
-        }
-        if (minX <= maxX) {
-            tracked.minBX = minX;
-            tracked.minBY = minY;
-            tracked.minBZ = minZ;
-            tracked.maxBX = maxX;
-            tracked.maxBY = maxY;
-            tracked.maxBZ = maxZ;
-        }
-    }
-
-    /**
-     * Pushes the child-existence bits for the ghost itself, one level at a time. The engine's own masks
-     * can be stale (data restored from disk), and a top-level request that is told "no children" is
-     * finished as an empty leaf - the ghost then has no node chain to be rendered from at all.
-     */
-    private static void pushGhostMasks(final me.cortex.voxy.client.core.VoxyRenderSystem vrs, final Tracked tracked) {
-        final java.util.Map<Long, Integer> masks = new java.util.HashMap<>();
-        for (final Long l0 : lvl0Keys(tracked)) {
-            final int x = sign21((int) (l0 & 0x1FFFFF));
-            final int y = sign21((int) ((l0 >> 42) & 0x1FFFFF));
-            final int z = sign21((int) ((l0 >> 21) & 0x1FFFFF));
-            for (int lvl = 1; lvl <= me.cortex.voxy.common.world.WorldEngine.MAX_LOD_LAYER; lvl++) {
-                final int shift = lvl - 1;
-                final int bit = ((x >> shift) & 1) | (((y >> shift) & 1) << 2) | (((z >> shift) & 1) << 1);
-                final long key = me.cortex.voxy.common.world.WorldEngine.getWorldSectionId(lvl,
-                        x >> lvl, y >> lvl, z >> lvl);
-                masks.merge(key, 1 << bit, (a, b) -> a | b);
-            }
-        }
-        for (final java.util.Map.Entry<Long, Integer> entry : masks.entrySet()) {
-            int mask = entry.getValue();
-            try {
-                final long key = entry.getKey();
-                final int lvl = me.cortex.voxy.common.world.WorldEngine.getLevel(key);
-                final var section = engine.acquire(lvl, me.cortex.voxy.common.world.WorldEngine.getX(key),
-                        me.cortex.voxy.common.world.WorldEngine.getY(key), me.cortex.voxy.common.world.WorldEngine.getZ(key));
-                try {
-                    mask |= section.getNonEmptyChildren() & 0xFF;
-                } finally {
-                    section.release();
-                }
-            } catch (final Throwable ignored) {
-            }
-            vrs.forceSableChildChangeRaw(entry.getKey(), mask);
-        }
-    }
-
-    private static java.util.List<Long> lvl0Keys(final Tracked tracked) {
-        final java.util.List<Long> keys = new java.util.ArrayList<>();
-        if (tracked.maxBX < tracked.minBX) {
-            return keys;
-        }
-        for (int x = tracked.minBX >> 5; x <= tracked.maxBX >> 5; x++) {
-            for (int y = tracked.minBY >> 5; y <= tracked.maxBY >> 5; y++) {
-                for (int z = tracked.minBZ >> 5; z <= tracked.maxBZ >> 5; z++) {
-                    keys.add(me.cortex.voxy.common.world.WorldEngine.getWorldSectionId(0, x, y, z));
-                }
-            }
-        }
-        return keys;
-    }
-
-    private static void requestNodes(final Tracked tracked) {
-        for (final Long l0 : lvl0Keys(tracked)) {
-            SableGhostRegistry.markInteresting(l0);
-        }
-        final Minecraft minecraft = Minecraft.getInstance();
-        final long now = minecraft.level == null ? 0 : minecraft.level.getGameTime();
-        if (now - tracked.lastNodeRequestTick < 100) {
-            return;
-        }
-        tracked.lastNodeRequestTick = now;
-        if (tracked.maxBX < tracked.minBX) {
-            return;
-        }
-        for (int x = tracked.minBX >> 9; x <= tracked.maxBX >> 9; x++) {
-            for (int y = tracked.minBY >> 9; y <= tracked.maxBY >> 9; y++) {
-                for (int z = tracked.minBZ >> 9; z <= tracked.maxBZ >> 9; z++) {
-                    PENDING_NODES.add(me.cortex.voxy.common.world.WorldEngine.getWorldSectionId(4, x, y, z));
-                }
-            }
-        }
-    }
-
-    /** Render thread: forwards the pending node requests to Voxy. */
-    static void drainNodeRequests() {
-        final var vrs = me.cortex.voxy.client.core.IGetVoxyRenderSystem.getNullable();
-        if (vrs == null) {
-            return;
-        }
-        // Sample the watch state every frame, before the early exit: the queues are empty in the
-        // steady state, which is exactly when the diagnostics are interesting.
-        for (final Tracked tracked : TRACKED.values()) {
-            if (tracked.cachedBake == null) {
-                continue;
-            }
-            int watched = 0;
-            int total = 0;
-            for (final Long section : lvl0Keys(tracked)) {
-                total++;
-                if (vrs.sableWatchState(section) != 0) {
-                    watched++;
-                }
-            }
-            WATCH_SUMMARY.put(tracked.id, watched + "/" + total + " sections watched");
-        }
-        // Sections whose events the router drops (never watched because they were empty when the
-        // node was built) still have to reach the node tree. Push the change at the TOP-LEVEL node
-        // only: NodeManager then works its way down on its own, reading each child's own mask from
-        // the engine - which is exactly what happens for a block written into a fresh section.
-        final long now = Minecraft.getInstance().level == null ? 0 : Minecraft.getInstance().level.getGameTime();
-        for (final Tracked tracked : TRACKED.values()) {
-            if (tracked.cachedBake == null || !tracked.baked || now - tracked.lastForcedChildTick < 20) {
-                continue;
-            }
-            tracked.lastForcedChildTick = now;
-            for (int x = tracked.minBX >> 9; x <= tracked.maxBX >> 9; x++) {
-                for (int y = tracked.minBY >> 9; y <= tracked.maxBY >> 9; y++) {
-                    for (int z = tracked.minBZ >> 9; z <= tracked.maxBZ >> 9; z++) {
-                        try {
-                            final var node = engine.acquire(me.cortex.voxy.common.world.WorldEngine.MAX_LOD_LAYER, x, y, z);
-                            try {
-                                vrs.forceSableChildChange(node);
-                            } finally {
-                                node.release();
-                            }
-                        } catch (final Throwable ignored) {
-                        }
-                    }
-                }
-            }
-        }
-        Long key;
-        // AsyncNodeManager.insertTopLevelNode rebuilds a node that already exists, so one ensure
-        // call per node is enough; no remove/add pair and no frame straddling needed.
-        // The node rebuild only recreates the tree: a section whose mesh was baked while it was
-        // still empty keeps returning that empty mesh from the geometry cache. Feed a world event
-        // for each of the ghost's level-0 sections (a few times, a second apart) so the cache entry
-        // is dropped and a real mesh is built from the data that is in the store right now.
-        for (final Tracked tracked : TRACKED.values()) {
-            if (tracked.cachedBake == null || !tracked.baked || tracked.remeshAttempts >= 5
-                    || now - tracked.lastRemeshTick < 20) {
-                continue;
-            }
-            tracked.lastRemeshTick = now;
-            tracked.remeshAttempts++;
-            for (final Long l0 : lvl0Keys(tracked)) {
-                final int sx = sign21((int) (l0 & 0x1FFFFF));
-                final int sy = sign21((int) ((l0 >> 42) & 0x1FFFFF));
-                final int sz = sign21((int) ((l0 >> 21) & 0x1FFFFF));
-                try {
-                    final var section = engine.acquire(0, sx, sy, sz);
-                    try {
-                        vrs.forceSableWorldEvent(section);
-                    } finally {
-                        section.release();
-                    }
-                } catch (final Throwable ignored) {
-                }
-            }
-        }
-        while ((key = PENDING_NODES.poll()) != null) {
-            // Unconditional: insertTopLevelNode rebuilds a node that already exists.
-            vrs.forceSableNode(key);
-        }
-        NEXT_FRAME_ADDS.clear();
-        // Periodic self-heal: the very first request can be lost while the renderer is still starting
-        // up, and a ghost that missed its node never renders until the ring happens to reach it.
-        if (now - lastNodeSweepTick >= 100) {
-            lastNodeSweepTick = now;
-            for (final Tracked tracked : TRACKED.values()) {
-                if (tracked.cachedBake == null || !tracked.baked) {
-                    continue;
-                }
-                requestNodesNow(tracked);
-                int dumped = 0;
-                for (final Long l0 : lvl0Keys(tracked)) {
-                    if (dumped++ >= 4) {
-                        break;
-                    }
-                    vrs.dumpSableChain(l0);
-                }
-            }
-        }
-    }
-
-    /**
-     * Debug: writes a 16^3 block of gold through the normal ghost path about 96 blocks ahead, above
-     * the ground, so it can be checked whether Voxy draws a ghost inside the vanilla render distance
-     * at all. Not tied to any Sable structure.
-     */
-    static java.util.List<String> testBlob() {
-        final Minecraft minecraft = Minecraft.getInstance();
-        if (minecraft.player == null) {
-            return java.util.List.of("blob: no player");
-        }
-        final var player = minecraft.player;
-        final double dirX = -Math.sin(Math.toRadians(player.getYRot()));
-        final double dirZ = Math.cos(Math.toRadians(player.getYRot()));
-        return testBlobAt(16, (int) Math.floor(player.getX() + dirX * 96.0),
-                (int) Math.floor(player.getY()) + 6, (int) Math.floor(player.getZ() + dirZ * 96.0));
-    }
-
-    /** Debug: same blob, but at the location of the first ghost (to separate data from location). */
-    /** Debug: blob 10 blocks beside the first ghost, at the same height (does that Y band render?). */
-    static java.util.List<String> testBlobSide() {
-        for (final Tracked tracked : TRACKED.values()) {
-            if (tracked.cachedPose == null) {
-                continue;
-            }
-            final double[] pose = tracked.cachedPose;
-            return testBlobAt(8, (int) Math.floor(pose[0]) + 10, (int) Math.floor(pose[1]) + 1,
-                    (int) Math.floor(pose[2]));
-        }
-        return java.util.List.of("blobside: no ghost");
-    }
-
-    static java.util.List<String> testBlobAtGhost() {
-        for (final Tracked tracked : TRACKED.values()) {
-            if (tracked.cachedPose == null) {
-                continue;
-            }
-            final double[] pose = tracked.cachedPose;
-            return testBlobAt(8, (int) Math.floor(pose[0]) - 4, (int) Math.floor(pose[1]) + 20,
-                    (int) Math.floor(pose[2]) - 4);
-        }
-        return java.util.List.of("blobhere: no ghost to place it at");
-    }
-
-    private static java.util.List<String> testBlobAt(final int size, final int cx0, final int cy0, final int cz0) {
-        final java.util.List<String> out = new java.util.ArrayList<>();
-        final Minecraft minecraft = Minecraft.getInstance();
-        if (engine == null || minecraft.level == null) {
-            out.add("blob: no engine");
-            return out;
-        }
-        final int cx = cx0 - (cx0 & 15);
-        final int cy = cy0 - (cy0 & 15);
-        final int cz = cz0 - (cz0 & 15);
-        final int blockId = engine.getMapper().getIdForBlockState(
-                net.minecraft.world.level.block.Blocks.GOLD_BLOCK.defaultBlockState());
-        final Map<Long, it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap> cells = new HashMap<>();
-        long count = 0;
-        for (int x = 0; x < size; x++) {
-            for (int y = 0; y < size; y++) {
-                for (int z = 0; z < size; z++) {
-                    final int wx = cx0 + x;
-                    final int wy = cy0 + y;
-                    final int wz = cz0 + z;
-                    final long key = ((long) ((wy >> 4) & 0x1FFFFF) << 42)
-                            | ((long) ((wz >> 4) & 0x1FFFFF) << 21) | ((wx >> 4) & 0x1FFFFF);
-                    final int idx = ((wy & 15) << 8) | ((wz & 15) << 4) | (wx & 15);
-                    cells.computeIfAbsent(key, k -> new it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap())
-                            .put(idx, me.cortex.voxy.common.world.other.Mapper.composeMappingId(
-                                    SableGhostRegistry.GHOST_LIGHT, blockId, Math.max(0, biomeId)));
-                    count++;
-                }
-            }
-        }
-        final UUID id = java.util.UUID.nameUUIDFromBytes("voxy-sable-test-blob".getBytes());
-        final SableGhostRegistry.ShipBake bake = new SableGhostRegistry.ShipBake(cells, count);
-        final double[] pose = {cx0 + size * 0.5, cy0 + size * 0.5, cz0 + size * 0.5, 0.0, 0.0, 0.0, 1.0};
-        SableGhostRegistry.of(engine).setShipBlocks(id, bake, pose, false);
-        SableGhostRenderer.build(id, cells, engine.getMapper());
-        final Tracked tracked = new Tracked(id);
-        tracked.cachedBake = bake;
-        tracked.cachedPose = pose;
-        tracked.present = false;
-        tracked.sableDrawing = false;
-        tracked.baked = true;
-        tracked.minBX = cx0;
-        tracked.minBY = cy0;
-        tracked.minBZ = cz0;
-        tracked.maxBX = cx0 + size - 1;
-        tracked.maxBY = cy0 + size - 1;
-        tracked.maxBZ = cz0 + size - 1;
-        TRACKED.put(id, tracked);
-        requestNodes(tracked);
-        out.add("blob: " + count + " cells at " + cx0 + " " + cy0 + " " + cz0
-                + " (sections start " + cx + " " + cy + " " + cz + ")");
-        return out;
-    }
-
-    /** Diagnostics: per-ghost router watch state, i.e. whether Voxy would react to its sections. */
-    /** Forces a rebuild of every node a ghost touches (remove now, add next frame). */
-    /** Queues a node-chain dump for every level-0 section a ghost touches. */
-    static java.util.List<String> dumpChains() {
-        final java.util.List<String> out = new java.util.ArrayList<>();
-        final var vrs = me.cortex.voxy.client.core.IGetVoxyRenderSystem.getNullable();
-        if (vrs == null) {
-            out.add("chain: no renderer");
-            return out;
-        }
-        int n = 0;
-        for (final Tracked tracked : TRACKED.values()) {
-            for (final Long l0 : lvl0Keys(tracked)) {
-                vrs.dumpSableChain(l0);
-                n++;
-            }
-        }
-        out.add("chain: " + n + " section(s) queued, see the log");
-        return out;
-    }
-
-    static java.util.List<String> rebuildGhostNodes() {
-        final java.util.List<String> out = new java.util.ArrayList<>();
-        int nodes = 0;
-        for (final Tracked tracked : TRACKED.values()) {
-            if (tracked.cachedBake == null) {
-                continue;
-            }
-            tracked.lastNodeRequestTick = 0;
-            nodes += requestNodesNow(tracked);
-        }
-        out.add("rebuild: " + nodes + " node(s) queued, wait a second and check again");
-        return out;
-    }
-
-    static java.util.List<String> why() {
-        final java.util.List<String> out = new java.util.ArrayList<>();
-        final var vrs = me.cortex.voxy.client.core.IGetVoxyRenderSystem.getNullable();
-        out.add("missed child changes: " + (vrs == null ? "no renderer" : vrs.sableMissedChildChanges()));
-        if (TRACKED.isEmpty()) {
-            out.add("why: no ghosts tracked");
-            return out;
-        }
-        for (final Tracked tracked : TRACKED.values()) {
-            String node = "?";
-            if (vrs != null && tracked.cachedBake != null && !tracked.cachedBake.cellsBySection().isEmpty()) {
-                final long first = tracked.cachedBake.cellsBySection().keySet().stream().findFirst().orElse(0L);
-                final int nx = sign21((int) (first & 0x1FFFFF));
-                final int ny = sign21((int) ((first >> 42) & 0x1FFFFF));
-                final int nz = sign21((int) ((first >> 21) & 0x1FFFFF));
-                final long nodeKey = me.cortex.voxy.common.world.WorldEngine.getWorldSectionId(4,
-                        nx >> 5, ny >> 5, nz >> 5);
-                node = vrs.isSableNodeKnown(nodeKey) ? "known" : "unknown";
-            }
-            out.add("    node=" + node);
-            if (vrs != null) {
-                int l0Watched = 0;
-                final java.util.List<Long> keys = lvl0Keys(tracked);
-                for (final Long k : keys) {
-                    if (vrs.sableWatchState(k) != 0) {
-                        l0Watched++;
-                    }
-                }
-                out.add("    lvl0 sections watched: " + l0Watched + "/" + keys.size());
-            }
-            out.add(tracked.id + (tracked.present ? " [tracked]" : " [ghost]") + ": "
-                    + WATCH_SUMMARY.getOrDefault(tracked.id, "not sampled yet (wait a frame)")
-                    + ", baked=" + tracked.baked
-                    + ", sections=" + (tracked.cachedBake == null ? 0 : tracked.cachedBake.cellsBySection().size()));
-        }
-        return out;
-    }
-
-    static void appendStatus(final List<String> out) {
-        out.add("bakes: " + bakeCount + ", avg " + String.format(java.util.Locale.ROOT, "%.2f", bakeCount == 0 ? 0.0 : bakeNanos / 1.0e6 / bakeCount)
-                + " ms, max " + String.format(java.util.Locale.ROOT, "%.2f", bakeMaxNanos / 1.0e6) + " ms");
-        out.add("tracked structures: " + TRACKED.size() + " (client side)");
-        if (engine != null) {
-            out.addAll(SableGhostRegistry.of(engine).describe());
-        }
-    }
-
     static void appendProbe(final List<String> out) {
         if (engine == null) {
             out.add("probe: no Voxy engine for this level");
@@ -1606,34 +1126,37 @@ final class SableBaker {
                             + (pose[1] - minecraft.player.getY()) * (pose[1] - minecraft.player.getY())
                             + (pose[2] - minecraft.player.getZ()) * (pose[2] - minecraft.player.getZ()));
             final String where = distance < 0 ? "" : String.format(java.util.Locale.ROOT, ", dist=%.0f", distance);
-            final String bbox = tracked.maxBX < tracked.minBX ? "" : String.format(java.util.Locale.ROOT,
-                    ", bbox=%d..%d/%d..%d/%d..%d", tracked.minBX, tracked.maxBX, tracked.minBY,
-                    tracked.maxBY, tracked.minBZ, tracked.maxBZ);
-            final String flags = ", sable=" + (tracked.sableDrawing ? "drawing" : "idle")
-                    + ", hull=" + (hullVisible(tracked.id) ? "on" : "off")
-                    + ", baked=" + tracked.baked + ", versions=" + tracked.cacheVersion + "/" + tracked.flushedVersion;
             if (tracked.cachedBake == null) {
-                out.add("  " + tracked.id + ": never captured (bakes=" + tracked.bakes + flags + where + ")");
+                out.add("  " + tracked.id + ": never captured (bakes=" + tracked.bakes + where + ")");
                 continue;
             }
             final String state;
             if (tracked.present && !tracked.baked) {
-                state = "suppressed near field (" + tracked.cachedBake.cellCount() + " cells cached, nothing written)";
+                state = "suppressed near field (Sable draws it; " + tracked.cachedBake.cellCount()
+                        + " cells cached, nothing written)";
             } else if (!tracked.baked) {
-                state = "cached, waiting for the hand-over";
+                state = "cached, waiting for the hand-over (versions=" + tracked.cacheVersion + "/" + tracked.flushedVersion + ")";
             } else {
                 final long present = SableGhostRegistry.of(engine).countCellsPresent(tracked.cachedBake.cellsBySection());
                 state = present + "/" + tracked.cachedBake.cellCount() + " cells in the LOD store"
                         + (present == 0 ? "  <-- written earlier but no longer there" : "");
             }
-            out.add("  " + tracked.id + (tracked.present ? " [tracked]" : " [ghost]") + ": " + state
-                    + ", sections=" + tracked.cachedBake.cellsBySection().size() + flags + bbox + where);
+            out.add("  " + tracked.id + (tracked.present ? " [tracked]" : " [ghost]")
+                    + ": " + state
+                    + ", sections=" + tracked.cachedBake.cellsBySection().size()
+                    + ", versions=" + tracked.cacheVersion + "/" + tracked.flushedVersion
+                    + where);
         }
+    }
+    static void appendStatus(final List<String> out) {
+        out.add("bakes: " + bakeCount + ", avg " + String.format(java.util.Locale.ROOT, "%.2f", bakeCount == 0 ? 0.0 : bakeNanos / 1.0e6 / bakeCount)
+                + " ms, max " + String.format(java.util.Locale.ROOT, "%.2f", bakeMaxNanos / 1.0e6) + " ms");
         out.add("tracked structures: " + TRACKED.size() + " (client side)");
         if (engine != null) {
             out.addAll(SableGhostRegistry.of(engine).describe());
         }
     }
+
     /**
      * Dumps everything needed to tell why a structure is or is not baking: the pose, Sable's own
      * world-space bounds, the plot chunk range, which coordinate space was chosen and the last
@@ -1932,6 +1455,40 @@ final class SableBaker {
     }
 
     /** Restores previously saved ghosts of this world into the LOD store. */
+    /** Recomputes the block bounds of a capture (restored ghosts never ran a bake cursor). */
+    private static void updateBounds(final Tracked tracked, final SableGhostRegistry.ShipBake bake) {
+        int minX = Integer.MAX_VALUE;
+        int minY = Integer.MAX_VALUE;
+        int minZ = Integer.MAX_VALUE;
+        int maxX = Integer.MIN_VALUE;
+        int maxY = Integer.MIN_VALUE;
+        int maxZ = Integer.MIN_VALUE;
+        for (final java.util.Map.Entry<Long, it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap> section
+                : bake.cellsBySection().entrySet()) {
+            final long key = section.getKey();
+            final int sx = sign21((int) (key & 0x1FFFFF)) * 16;
+            final int sy = sign21((int) ((key >> 42) & 0x1FFFFF)) * 16;
+            final int sz = sign21((int) ((key >> 21) & 0x1FFFFF)) * 16;
+            for (final Long cell : section.getValue().keySet()) {
+                final int index = (int) (long) cell;
+                minX = Math.min(minX, sx + (index & 15));
+                minZ = Math.min(minZ, sz + ((index >> 4) & 15));
+                minY = Math.min(minY, sy + ((index >> 8) & 15));
+                maxX = Math.max(maxX, sx + (index & 15));
+                maxZ = Math.max(maxZ, sz + ((index >> 4) & 15));
+                maxY = Math.max(maxY, sy + ((index >> 8) & 15));
+            }
+        }
+        if (minX <= maxX) {
+            tracked.minBX = minX;
+            tracked.minBY = minY;
+            tracked.minBZ = minZ;
+            tracked.maxBX = maxX;
+            tracked.maxBY = maxY;
+            tracked.maxBZ = maxZ;
+        }
+    }
+
     private static void restoreGhosts(final String worldId) {
         if (engine == null || worldId == null || !VoxyConfig.CONFIG.sableGhostPersist) {
             return;
@@ -1993,9 +1550,6 @@ final class SableBaker {
                 tracked.present = false;
                 restored++;
                 tracked.sableDrawing = false;
-                // Restored ghosts need the same publishing as freshly captured ones, otherwise
-                // nothing asks the renderer for their nodes.
-                requestNodes(tracked);
             }
             if (restored > 0) {
                 Logger.info("[Voxy] Sable LOD: restored " + restored + " ghost structure(s) from " + file.getFileName());

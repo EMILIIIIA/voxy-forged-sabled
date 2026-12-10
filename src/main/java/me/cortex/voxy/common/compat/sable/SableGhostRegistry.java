@@ -48,19 +48,6 @@ public final class SableGhostRegistry {
     private static final Map<WorldEngine, SableGhostRegistry> REGISTRIES = new ConcurrentHashMap<>();
 
     /**
-     * Level-0 section keys that belong to a ghost, so the mesh pipeline can report what it made of
-     * them. Diagnostics only, bounded.
-     */
-    public static final it.unimi.dsi.fastutil.longs.LongOpenHashSet INTERESTING = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
-
-    /** Marks a level-0 section as belonging to a ghost (diagnostics). */
-    public static void markInteresting(final long lvl0Key) {
-        if (INTERESTING.size() < 64) {
-            INTERESTING.add(lvl0Key);
-        }
-    }
-
-    /**
      * Packed light byte for ghost voxels: sky light 15, block light 0.
      *
      * <p>The nibbles are low = sky, high = block (see {@code VoxelIngestService.getLightingSupplier}

@@ -159,11 +159,6 @@ public class VoxyConfig {
     // flat-coloured hull to fill that band. Off by default - the ghost is then shown by Voxy only,
     // which means the few-block band between "Sable stopped drawing" and "Voxy starts" stays empty.
     public boolean sableGhostHull = true;
-    // Where the hull stops and Voxy is expected to have taken over, in blocks. 0 = automatic
-    // (render distance * 16 + 16). A little past the boundary on purpose: Voxy only starts drawing a
-    // section once its node tree has been rebuilt for that area, and hiding the hull at the exact
-    // boundary left a hole in the band where neither renderer drew the ship.
-    public int sableGhostHullMaxBlocks = 0;
     private static VoxyConfig loadOrCreate() {
         if (VoxyCommon.isAvailable()) {
             var path = getConfigPath();
