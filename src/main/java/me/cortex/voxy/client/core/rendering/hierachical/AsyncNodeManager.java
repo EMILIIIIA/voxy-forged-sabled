@@ -67,6 +67,7 @@ public class AsyncNodeManager {
     private final BasicAsyncGeometryManager geometryManager;
     private final IGeometryData geometryData;
     private final SectionUpdateRouter router;
+    private final RenderGenerationService renderService;
 
     private final GeometryCache geometryCache = new GeometryCache(1L<<32);
 
@@ -120,6 +121,8 @@ public class AsyncNodeManager {
             }
         }, renderService::enqueueTask, this::submitChildChange);
         renderService.setResultConsumer(this::submitGeometryResult);
+
+        this.renderService = renderService;
 
         this.manager = new NodeManager(maxNodeCount, this.geometryManager, this.router);
 
@@ -707,6 +710,11 @@ public class AsyncNodeManager {
     public void forceChildChangeRaw(final long pos, final int mask) {
         this.rawChildChanges.add(new long[]{pos, mask});
         this.addWork();
+    }
+
+    /** Asks the mesh service for this section directly (used to complete a stuck node request). */
+    public void enqueueSableBake(final long pos) {
+        this.renderService.enqueueTask(pos);
     }
 
 

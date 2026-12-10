@@ -556,6 +556,11 @@ public class VoxyRenderSystem {
         this.nodeManager.forceChildChangeRaw(pos, mask);
     }
 
+    /** Asks for a mesh of this section directly, to complete a node request that is still pending. */
+    public void sableBakeSection(final long pos) {
+        this.nodeManager.enqueueSableBake(pos);
+    }
+
     /** Worker thread: dumps the node chain from the top-level node down to this level-0 section. */
     public void dumpSableChain(final long lvl0Pos) {
         this.nodeManager.dumpChain(lvl0Pos);
