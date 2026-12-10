@@ -72,6 +72,7 @@ final class SableBaker {
     private static WorldEngine engine;
     private static int biomeId = -1;
     private static long lastScanTick = -1_000_000L;
+    private static long lastNodeSweepTick;
     private static int cursor;
     private static boolean warnedNoPlot;
     private static String loadedWorldId;
@@ -1196,8 +1197,6 @@ final class SableBaker {
     static void drainNodeRequests() {
         final var vrs = me.cortex.voxy.client.core.IGetVoxyRenderSystem.getNullable();
         if (vrs == null) {
-            PENDING_NODES.clear();
-            NEXT_FRAME_ADDS.clear();
             return;
         }
         // Sample the watch state every frame, before the early exit: the queues are empty in the
