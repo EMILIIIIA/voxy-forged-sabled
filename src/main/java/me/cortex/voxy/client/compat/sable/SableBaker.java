@@ -1156,6 +1156,43 @@ final class SableBaker {
      * The renderer watches 32-block level-0 sections, not the 16-block sectors the bake uses, so the
      * watch state has to be sampled on these keys.
      */
+    /** Recomputes the block bounds of a capture (restored ghosts have no bake cursor to do it). */
+    private static void updateBounds(final Tracked tracked, final SableGhostRegistry.ShipBake bake) {
+        int minX = Integer.MAX_VALUE;
+        int minY = Integer.MAX_VALUE;
+        int minZ = Integer.MAX_VALUE;
+        int maxX = Integer.MIN_VALUE;
+        int maxY = Integer.MIN_VALUE;
+        int maxZ = Integer.MIN_VALUE;
+        for (final java.util.Map.Entry<Long, it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap> section
+                : bake.cellsBySection().entrySet()) {
+            final long key = section.getKey();
+            final int sx = sign21((int) (key & 0x1FFFFF)) * 16;
+            final int sy = sign21((int) ((key >> 42) & 0x1FFFFF)) * 16;
+            final int sz = sign21((int) ((key >> 21) & 0x1FFFFF)) * 16;
+            for (final Long cell : section.getValue().keySet()) {
+                final int index = (int) (long) cell;
+                final int wx = sx + (index & 15);
+                final int wz = sz + ((index >> 4) & 15);
+                final int wy = sy + ((index >> 8) & 15);
+                minX = Math.min(minX, wx);
+                minY = Math.min(minY, wy);
+                minZ = Math.min(minZ, wz);
+                maxX = Math.max(maxX, wx);
+                maxY = Math.max(maxY, wy);
+                maxZ = Math.max(maxZ, wz);
+            }
+        }
+        if (minX <= maxX) {
+            tracked.minBX = minX;
+            tracked.minBY = minY;
+            tracked.minBZ = minZ;
+            tracked.maxBX = maxX;
+            tracked.maxBY = maxY;
+            tracked.maxBZ = maxZ;
+        }
+    }
+
     private static java.util.List<Long> lvl0Keys(final Tracked tracked) {
         final java.util.List<Long> keys = new java.util.ArrayList<>();
         if (tracked.maxBX < tracked.minBX) {
@@ -1869,6 +1906,7 @@ final class SableBaker {
                 SableGhostRenderer.build(id, bake.cellsBySection(), engine.getMapper());
                 final Tracked tracked = TRACKED.computeIfAbsent(id, Tracked::new);
                 tracked.cachedBake = bake;
+                updateBounds(tracked, bake);
                 tracked.cachedPose = pose;
                 tracked.cacheVersion++;
                 tracked.flushedVersion = tracked.cacheVersion;
