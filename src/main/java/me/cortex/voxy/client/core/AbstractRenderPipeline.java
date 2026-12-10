@@ -15,6 +15,7 @@ import me.cortex.voxy.client.core.rendering.util.DownloadStream;
 import me.cortex.voxy.common.util.TrackedObject;
 import org.joml.Matrix4f;
 import org.lwjgl.opengl.GL30;
+import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 
 import java.util.List;
@@ -40,6 +41,7 @@ import static org.lwjgl.opengl.GL42.GL_NOTEQUAL;
 import static org.lwjgl.opengl.GL42.glDepthFunc;
 import static org.lwjgl.opengl.GL42.*;
 import static org.lwjgl.opengl.GL45.glClearNamedFramebufferfi;
+import static org.lwjgl.opengl.GL45.glClearNamedFramebufferfv;
 import static org.lwjgl.opengl.GL45.glGetNamedFramebufferAttachmentParameteri;
 import static org.lwjgl.opengl.GL45C.glBindTextureUnit;
 
@@ -118,7 +120,8 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
         glBindFramebuffer(GL_FRAMEBUFFER, sourceFrameBuffer);
     }
 
-    protected void initDepthStencil(int sourceFrameBuffer, int targetFb, int srcWidth, int srcHeight, int width, int height) {
+    protected void initDepthStencil(int sourceFrameBuffer, int targetFb, int srcWidth, int srcHeight,
+                                    int width, int height, boolean sableNearLod) {
         glClearNamedFramebufferfi(targetFb, GL_DEPTH_STENCIL, 0, 1.0f, 1);
         // using blit to copy depth from mismatched depth formats is not portable so instead a full screen pass is performed for a depth copy
         // the mismatched formats in this case is the d32 to d24s8
@@ -156,14 +159,23 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
         glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
         glStencilFunc(GL_EQUAL, 0, 0xFF);
 
-        this.depthSetBlit.blit();
+        if (sableNearLod) {
+            // Keep vanilla coverage in stencil bit 0 and leave depth open for the Sable-only
+            // draw. Its fragment shader tests the original depth in vanilla projection space.
+            glDepthMask(true);
+            try (var stack = MemoryStack.stackPush()) {
+                glClearNamedFramebufferfv(targetFb, GL_DEPTH, 0, stack.floats(1.0f));
+            }
+        } else {
+            this.depthSetBlit.blit();
+        }
 
         glDepthFunc(GL_LEQUAL);
         glColorMask(true,true,true,true);
 
         //Make voxy terrain render only where there isnt mc terrain
         glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
-        glStencilFunc(GL_EQUAL, 1, 0xFF);
+        glStencilFunc(GL_EQUAL, 1, 1);
     }
 
     private static final long SCRATCH = MemoryUtil.nmemAlloc(4*4*4);

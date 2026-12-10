@@ -31,6 +31,8 @@ import java.util.List;
 import static org.lwjgl.opengl.ARBIndirectParameters.GL_PARAMETER_BUFFER_ARB;
 import static org.lwjgl.opengl.ARBIndirectParameters.glMultiDrawElementsIndirectCountARB;
 import static org.lwjgl.opengl.GL11.*;
+import static org.lwjgl.opengl.GL20C.glGetUniformLocation;
+import static org.lwjgl.opengl.GL20C.glUniform1i;
 import static org.lwjgl.opengl.GL15.GL_ELEMENT_ARRAY_BUFFER;
 import static org.lwjgl.opengl.GL15.glBindBuffer;
 import static org.lwjgl.opengl.GL30.glBindBufferBase;
@@ -88,6 +90,9 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
 
             .compile();
 
+    private final int opaqueGhostPassUniform;
+    private final int translucentGhostPassUniform;
+
     private final GlBuffer uniform = new GlBuffer(1024).zero();//TODO move to viewport?
 
     //TODO: needs to be in the viewport, since it contains the compute indirect call/values
@@ -130,6 +135,8 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         translucentFrag = translucentFrag==null?frag:translucentFrag;
 
         this.translucentTerrainShader = tryCompilePatchedOrNormal(builder.define("TRANSLUCENT"), translucentFrag, frag);
+        this.opaqueGhostPassUniform = glGetUniformLocation(this.terrainShader.id(), "sableGhostPass");
+        this.translucentGhostPassUniform = glGetUniformLocation(this.translucentTerrainShader.id(), "sableGhostPass");
     }
 
     private void uploadUniformBuffer(MDICViewport viewport) {
@@ -178,6 +185,16 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         var level = Minecraft.getInstance().level;
         float seaLevel = (VoxyConfig.CONFIG.waterFix && level != null) ? level.getSeaLevel() : 0.0f;
         MemoryUtil.memPutFloat(ptr, seaLevel); ptr += 4;
+        MemoryUtil.memPutInt(ptr, viewport.sableVanillaDepthTexture != 0 ? 1 : 0); ptr += 4;
+        ptr += 12; // std140: the projection matrix starts at byte 128.
+        if (viewport.sableVanillaDepthTexture != 0) {
+            new Matrix4f(viewport.vanillaProjection).mul(new Matrix4f(viewport.projection).invert())
+                    .getToAddress(ptr);
+            ptr += 64;
+            viewport.sableSourceViewport.getToAddress(ptr); ptr += 16;
+            MemoryUtil.memPutFloat(ptr, 1.0f / viewport.width); ptr += 4;
+            MemoryUtil.memPutFloat(ptr, 1.0f / viewport.height);
+        }
 
         UploadStream.INSTANCE.commit();
     }
@@ -191,10 +208,32 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, viewport.positionScratchBuffer.id);
         LightMapHelper.bind(1);
         glBindTextureUnit(2, viewport.depthBoundingBuffer.getDepthTex().id);
+        if (viewport.sableVanillaDepthTexture != 0) {
+            glBindSampler(3, 0);
+            glBindTextureUnit(3, viewport.sableVanillaDepthTexture);
+        }
 
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, SharedIndexBuffer.INSTANCE.id());
         glBindBuffer(GL_DRAW_INDIRECT_BUFFER, viewport.drawCallBuffer.id);
         glBindBuffer(GL_PARAMETER_BUFFER_ARB, viewport.drawCountCallBuffer.id);
+    }
+
+    private void drawTerrain(MDICViewport viewport, int ghostPassUniform, long indirectOffset,
+                             long drawCountOffset, int maxDrawCount) {
+        glMultiDrawElementsIndirectCountARB(GL_TRIANGLES, GL_UNSIGNED_SHORT, indirectOffset, drawCountOffset, maxDrawCount, 0);
+        if (viewport.sableVanillaDepthTexture == 0 || ghostPassUniform < 0) return;
+
+        // Ordinary terrain above uses the original stencil coverage. Only tagged ghost faces
+        // are admitted here. Record their depth writes in stencil bit 1 for Iris' depth cleanup.
+        glStencilMask(2);
+        glStencilFunc(GL_ALWAYS, 2, 0);
+        glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+        glUniform1i(ghostPassUniform, 1);
+        glMultiDrawElementsIndirectCountARB(GL_TRIANGLES, GL_UNSIGNED_SHORT, indirectOffset, drawCountOffset, maxDrawCount, 0);
+        glUniform1i(ghostPassUniform, 0);
+        glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+        glStencilMask(0xFF);
+        glStencilFunc(GL_EQUAL, 1, 1);
     }
 
     private void renderTerrain(MDICViewport viewport, long indirectOffset, long drawCountOffset, int maxDrawCount) {
@@ -215,7 +254,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         if (VoxyClient.getOcclusionDebugState()==3) {
             glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
         }
-        glMultiDrawElementsIndirectCountARB(GL_TRIANGLES, GL_UNSIGNED_SHORT, indirectOffset, drawCountOffset, maxDrawCount, 0);
+        this.drawTerrain(viewport, this.opaqueGhostPassUniform, indirectOffset, drawCountOffset, maxDrawCount);
         if (VoxyClient.getOcclusionDebugState()==3) {
             glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
         }
@@ -255,7 +294,8 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
 
         glMemoryBarrier(GL_COMMAND_BARRIER_BIT|GL_SHADER_STORAGE_BARRIER_BIT);//Barrier everything is needed
         glProvokingVertex(GL_FIRST_VERTEX_CONVENTION);
-        glMultiDrawElementsIndirectCountARB(GL_TRIANGLES, GL_UNSIGNED_SHORT, TRANSLUCENT_OFFSET*5*4, 4*4, Math.min(this.geometryManager.getSectionCount(), 100_000), 0);
+        this.drawTerrain(viewport, this.translucentGhostPassUniform, TRANSLUCENT_OFFSET*5*4, 4*4,
+                Math.min(this.geometryManager.getSectionCount(), 100_000));
 
         glEnable(GL_CULL_FACE);
         glBindVertexArray(0);
@@ -301,7 +341,9 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
             glColorMask(false, false, false, false);
             glDepthMask(false);
             glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT|GL_COMMAND_BARRIER_BIT);
+            if (viewport.sableVanillaDepthTexture != 0) glDisable(GL_STENCIL_TEST);
             glDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_BYTE, 6*4);
+            if (viewport.sableVanillaDepthTexture != 0) glEnable(GL_STENCIL_TEST);
             glDepthMask(true);
             glColorMask(true, true, true, true);
             glDisable(GL_DEPTH_TEST);

@@ -121,9 +121,8 @@ public class VoxyConfig {
     // the vanilla view distance and stay visible after Sable stops tracking / unloads them.
     // Only active when the Sable mod is installed; see me.cortex.voxy.client.compat.sable.
     public boolean sableCompat = true;
-    // Structures closer than this are left to Sable's own renderer (no ghost, no double drawing);
-    // farther than this they are baked into Voxy. 0 = automatic: the client render distance, which
-    // is also where Sable's own renderer stops drawing sub-levels.
+    // Optional distance override for publishing a ghost even while Sable still draws it.
+    // 0 = publish on Sable's rendering or tracking handover only.
     public int sableBakeMinChunks = 0;
     // 0 = no upper bound (bake everything Sable still tracks). Otherwise the bake stops here and
     // lets the previously baked ghost stand in.

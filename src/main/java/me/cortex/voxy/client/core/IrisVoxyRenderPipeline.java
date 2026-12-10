@@ -136,7 +136,8 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
             srcWidth = viewport.width;
             srcHeight = viewport.height;
         }
-        this.initDepthStencil(sourceFramebuffer, this.fb.framebuffer.id, srcWidth, srcHeight, viewport.width, viewport.height);
+        this.initDepthStencil(sourceFramebuffer, this.fb.framebuffer.id, srcWidth, srcHeight, viewport.width, viewport.height,
+                viewport.sableVanillaDepthTexture != 0);
         return this.fb.getDepthTex().id;
     }
 
@@ -157,7 +158,7 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
             glDepthFunc(GL_ALWAYS);
             glStencilFunc(GL_EQUAL, 0, 0xFF);//set the depth to 1 where the mask is 0
             this.shaderDepthHackFixTransformBlit.blit();
-            glStencilFunc(GL_EQUAL, 1, 0xFF);//revert the mask test
+            glStencilFunc(GL_EQUAL, 1, 1);//Restore vanilla coverage. Bit 1 identifies drawn Sable fragments.
             glDepthFunc(GL_LEQUAL);
             glColorMask(true, true, true, true);
         }

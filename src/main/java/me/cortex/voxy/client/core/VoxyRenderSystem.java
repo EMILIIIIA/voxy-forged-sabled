@@ -46,6 +46,8 @@ import org.lwjgl.opengl.GL11;
 import java.util.Arrays;
 import java.util.List;
 
+import me.cortex.voxy.common.compat.sable.SableGhostRegistry;
+
 import static org.lwjgl.opengl.GL11.GL_VIEWPORT;
 import static org.lwjgl.opengl.GL11.glGetIntegerv;
 import static org.lwjgl.opengl.GL11C.*;
@@ -53,6 +55,7 @@ import static org.lwjgl.opengl.GL30C.*;
 import static org.lwjgl.opengl.GL33.glBindSampler;
 import static org.lwjgl.opengl.GL43.GL_SHADER_STORAGE_BUFFER;
 import static org.lwjgl.opengl.GL43C.GL_SHADER_STORAGE_BUFFER_BINDING;
+import static org.lwjgl.opengl.GL45.glGetNamedFramebufferAttachmentParameteri;
 
 public class VoxyRenderSystem {
     private final WorldEngine worldIn;
@@ -72,6 +75,7 @@ public class VoxyRenderSystem {
     private final ViewportSelector<?> viewportSelector;
 
     private final AbstractRenderPipeline pipeline;
+    private boolean loggedSableDepthSource;
 
     // Fog state captured by MixinFogRenderer at the end of setupFog, i.e. after vanilla's
     // medium/effect fog AND every other mod's RenderFog listener have run. The LOD composite
@@ -326,6 +330,25 @@ public class VoxyRenderSystem {
 
         //this.autoBalanceSubDivSize();
 
+        viewport.sableVanillaDepthTexture = 0;
+        if (!IrisUtil.irisShadowActive() && VoxyConfig.CONFIG.sableCompat
+                && SableGhostRegistry.hasGhostsNear(this.getEngine(), viewport.cameraX, viewport.cameraZ,
+                        Minecraft.getInstance().options.getEffectiveRenderDistance() + 2)) {
+            int attachmentType = glGetNamedFramebufferAttachmentParameteri(boundFB, GL_DEPTH_ATTACHMENT,
+                    GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE);
+            if (attachmentType == GL_TEXTURE && dims[2] > 0 && dims[3] > 0) {
+                viewport.sableVanillaDepthTexture = glGetNamedFramebufferAttachmentParameteri(
+                        boundFB, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME);
+                viewport.sableSourceViewport.set(dims[0], dims[1], dims[2], dims[3]);
+            }
+            if (!this.loggedSableDepthSource) {
+                this.loggedSableDepthSource = true;
+                Logger.info("Sable near LOD: " + (viewport.sableVanillaDepthTexture != 0 ? "enabled" : "missing source depth texture")
+                        + ", pipeline=" + this.pipeline.getClass().getSimpleName()
+                        + ", source=" + dims[2] + "x" + dims[3] + ", LOD=" + viewport.width + "x" + viewport.height
+                        + ", depth attachment type=" + attachmentType);
+            }
+        }
         this.pipeline.preSetup(viewport);
 
         TimingStatistics.E.start();

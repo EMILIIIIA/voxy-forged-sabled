@@ -202,6 +202,8 @@ public class RenderDataFactory {
         return type;
     }
 
+    private static final long GHOST_QUAD_BIT = 1L << 63;
+
     private static long packPartialQuadData(int modelId, long state, long metadata) {
         //This uses hardcoded data to shuffle things
         long lightAndBiome =  (state&((0x1FFL<<47)|(0xFFL<<56)))>>>1;
@@ -209,6 +211,9 @@ public class RenderDataFactory {
         lightAndBiome &= ModelQueries.isFullyOpaque(metadata)?~(0xFFL<<55):-1;//If its fully opaque it always uses neighbor light?
 
         long quadData = lightAndBiome;
+        if ((state & me.cortex.voxy.common.compat.sable.SableGhostRegistry.GHOST_VOXEL_BIT) != 0) {
+            quadData |= GHOST_QUAD_BIT; // Spare high bit of the packed quad format.
+        }
         quadData |= Integer.toUnsignedLong(modelId)<<26;
         quadData |= getQuadTyping(metadata);//Returns the typing already shifted by 1
         return quadData;

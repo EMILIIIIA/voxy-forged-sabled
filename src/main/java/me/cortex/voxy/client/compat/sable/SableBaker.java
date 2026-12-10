@@ -38,10 +38,8 @@ import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -159,18 +157,16 @@ final class SableBaker {
         if (engine != null) {
             maybePersistGhosts(minecraft);
         }
-        if (container == null || engine == null) {
+        if (engine == null) {
             return;
         }
 
         final long gameTime = minecraft.level.getGameTime();
         final int interval = Math.max(1, VoxyConfig.CONFIG.sableBakeIntervalTicks);
-        final List<? extends SubLevel> subLevels = container.getAllSubLevels();
-        final Set<UUID> seen = new HashSet<>(subLevels.size());
+        final List<? extends SubLevel> subLevels = container == null ? List.of() : container.getAllSubLevels();
         final Map<UUID, ClientSubLevel> byId = new HashMap<>(subLevels.size());
         for (final SubLevel raw : subLevels) {
-            if (raw instanceof ClientSubLevel client && client.getUniqueId() != null) {
-                seen.add(client.getUniqueId());
+            if (raw instanceof ClientSubLevel client && !client.isRemoved() && client.getUniqueId() != null) {
                 byId.put(client.getUniqueId(), client);
             }
         }
@@ -179,28 +175,22 @@ final class SableBaker {
         // the next bake scan made the ghost appear up to one interval late, which at flight speed is
         // exactly the "ten blocks of nothing" seen in game.
         for (final Tracked tracked : TRACKED.values()) {
-            if (seen.contains(tracked.id)) {
-                final ClientSubLevel live = byId.get(tracked.id);
-                if (live != null) {
-                    try {
-                        updateHandover(minecraft, live, tracked);
-                    } catch (final Throwable ignored) {
-                    }
+            final ClientSubLevel live = byId.get(tracked.id);
+            if (live != null) {
+                tracked.present = true;
+                try {
+                    updateHandover(minecraft, live, tracked);
+                } catch (final Throwable ignored) {
                 }
                 continue;
             }
             if (!tracked.present) {
                 continue;
             }
-            flushCache(tracked);
-            SableGhostRegistry.of(engine).markRemoved(tracked.id);
-            if (!tracked.baked && tracked.cachedBake != null) {
-                // It was published once but dropped (near field): put it back, otherwise the ship
-                // stays invisible until it is captured again.
-                flushCache(tracked, true);
-            }
             tracked.sableDrawing = false;
             tracked.present = false;
+            flushCache(tracked, !tracked.baked);
+            SableGhostRegistry.of(engine).markRemoved(tracked.id);
             Logger.info("[Voxy] Sable structure " + tracked.id + " left the client"
                     + (tracked.cachedBake == null ? " (nothing was baked yet - no ghost)" : " - its LOD stays as a ghost"));
         }
@@ -223,7 +213,6 @@ final class SableBaker {
             if (id == null) {
                 continue;
             }
-            seen.add(id);
             final Tracked tracked = TRACKED.computeIfAbsent(id, Tracked::new);
             tracked.present = true;
             tracked.missingScans = 0;
@@ -239,7 +228,7 @@ final class SableBaker {
                 continue;
             }
             try {
-                if (handleStructure(minecraft, subLevel, pose, tracked, id, maxBakes, bakesThisScan)) {
+                if (handleStructure(minecraft, subLevel, pose, tracked, maxBakes, bakesThisScan)) {
                     bakesThisScan++;
                 }
             } catch (final Throwable t) {
@@ -326,13 +315,11 @@ final class SableBaker {
         return Math.max(32.0, Math.min(96.0, SableServerRange.trackingRange() - 32.0));
     }
 
-    /** @return true when a bake happened (so the per-scan budget is consumed). */
     /**
      * Per-tick hand-over watchdog. In game, Sable stops drawing a structure well before the
      * vanilla/LOD boundary, and at a different distance for every structure (its culling follows the
-     * plot chunks, not the vanilla view distance). The only reliable signal is Sable's own render
-     * data: when it reports no visible compiled sections, the bridge takes over - the hull fills the
-     * band where neither Sable nor Voxy draws, and Voxy draws the ghost past its own boundary.
+     * plot chunks). The compiled-section count also reacts to camera visibility, so debounce
+     * the transition before publishing the cached snapshot.
      */
     private static void updateHandover(final Minecraft minecraft, final ClientSubLevel subLevel, final Tracked tracked) {
         final Pose3dc pose;
@@ -347,7 +334,7 @@ final class SableBaker {
         final boolean drawing;
         try {
             final SubLevelRenderData renderData = subLevel.getRenderData();
-            drawing = renderData != null && renderData.getVisibleSectionCount() > 0;
+            drawing = !subLevel.isRemoved() && renderData != null && renderData.getVisibleSectionCount() > 0;
         } catch (final Throwable t) {
             return;
         }
@@ -362,18 +349,13 @@ final class SableBaker {
             tracked.sableDrawing = false;
             tracked.sableCutoff = Math.sqrt(distanceSq);
         }
-        if (!tracked.sableDrawing && tracked.cachedBake != null && distanceSq > 48.0 * 48.0) {
-            flushCache(tracked);
-        }
+        syncPublication(tracked, minecraft, pose);
     }
 
     private static boolean handleStructure(final Minecraft minecraft, final ClientSubLevel subLevel,
-                                           final Pose3dc pose, final Tracked tracked, final UUID id,
+                                           final Pose3dc pose, final Tracked tracked,
                                            final int maxBakes, final int bakesThisScan) {
         final double distance = horizontalDistanceSq(minecraft, pose);
-        final double minChunks = effectiveMinChunks(minecraft);
-        final double minDistance = minChunks * 16.0;
-        final double dropDistance = Math.max(1.0, minChunks - 2.0) * 16.0;
         final double maxDistance = VoxyConfig.CONFIG.sableBakeMaxChunks > 0
                 ? (double) VoxyConfig.CONFIG.sableBakeMaxChunks * 16.0
                 : Double.MAX_VALUE;
@@ -396,22 +378,27 @@ final class SableBaker {
             }
         }
 
-        // 2) Near field: Sable's own renderer draws it, so there must be no ghost. Two chunks of
-        //    hysteresis so a structure hovering on the boundary does not flicker in and out.
-        if (distance < dropDistance * dropDistance) {
-            if (tracked.baked) {
-                SableGhostRegistry.of(engine).dropShip(id);
-                SableGhostRenderer.drop(id);
-                tracked.baked = false;
-            }
-            return didWork;
-        }
-
-        // 3) Past the hand-over point: show the cached bake as LOD.
-        if (distance >= minDistance * minDistance) {
-            flushCache(tracked, !tracked.baked);
-        }
+        syncPublication(tracked, minecraft, pose);
         return didWork;
+    }
+
+    private static void syncPublication(Tracked tracked, Minecraft minecraft, Pose3dc pose) {
+        if (!tracked.sableDrawing) {
+            flushCache(tracked, !tracked.baked);
+            return;
+        }
+        // An explicit distance limit retains the old far-distance publishing override.
+        int configured = VoxyConfig.CONFIG.sableBakeMinChunks;
+        double overrideDistance = configured * 16.0;
+        if (configured > 0 && horizontalDistanceSq(minecraft, pose) >= overrideDistance * overrideDistance) {
+            flushCache(tracked, !tracked.baked);
+            return;
+        }
+        if (tracked.baked) {
+            SableGhostRegistry.of(engine).dropShip(tracked.id);
+            SableGhostRenderer.drop(tracked.id);
+            tracked.baked = false;
+        }
     }
 
     /** Writes the cached bake into Voxy's world storage (idempotent until the next bake). */
@@ -421,7 +408,7 @@ final class SableBaker {
 
     /** @param force write even when this cache version was already flushed */
     private static void flushCache(final Tracked tracked, final boolean force) {
-        if (!force && !tracked.cacheIsFresh()) {
+        if (tracked.cachedBake == null || (!force && !tracked.cacheIsFresh())) {
             return;
         }
         SableGhostRegistry.ShipBake bake = tracked.cachedBake;
@@ -508,22 +495,6 @@ final class SableBaker {
 
     private static boolean samePose(final double[] previous, final Pose3dc pose) {
         return !poseChanged(previous, pose);
-    }
-
-    private static double effectiveMinChunks(final Minecraft minecraft) {
-        final int configured = VoxyConfig.CONFIG.sableBakeMinChunks;
-        if (configured > 0) {
-            return configured;
-        }
-        // Sable's own renderer draws sub-levels inside the client render distance, so that is also
-        // the hand-over point: closer than this Sable draws the real thing, farther Voxy draws the
-        // baked ghost.
-        // Hand over well BEFORE Sable stops drawing: Sable culls a structure as soon as its plot
-        // chunks fall out of the client view, which happens at the render distance, while Voxy only
-        // picks the ghost up a little later. Flushing at renderDistance - 4 closes that gap: the
-        // ghost already exists when Sable disappears, instead of leaving a dead zone where neither
-        // renderer draws the ship.
-        return Math.max(2, minecraft.options.getEffectiveRenderDistance() - 4);
     }
 
     private static double horizontalDistanceSq(final Minecraft minecraft, final Pose3dc pose) {
@@ -1179,10 +1150,10 @@ final class SableBaker {
             out.add("debug: Sable has no container for this level");
             return;
         }
-        final List<? extends SubLevel> subLevels = container.getAllSubLevels();
+        final List<? extends SubLevel> subLevels = container == null ? List.of() : container.getAllSubLevels();
         out.add("debug: client sub-levels = " + subLevels.size()
                 + ", engine = " + (engine == null ? "none" : "ok")
-                + ", min chunks = " + String.format(java.util.Locale.ROOT, "%.1f", effectiveMinChunks(minecraft)));
+                + ", distance override chunks = " + VoxyConfig.CONFIG.sableBakeMinChunks);
         final java.util.ArrayList<ClientSubLevel> nearest = new java.util.ArrayList<>();
         for (final SubLevel raw : subLevels) {
             if (raw instanceof ClientSubLevel client) {

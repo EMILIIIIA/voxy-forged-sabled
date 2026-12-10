@@ -11,6 +11,8 @@
 
 layout(binding = 0) uniform sampler2D blockModelAtlas;
 layout(binding = 2) uniform sampler2D depthTex;
+layout(binding = 3) uniform sampler2D sableVanillaDepth;
+uniform bool sableGhostPass;
 
 //#define DEBUG_RENDER
 
@@ -170,10 +172,24 @@ void main() {
         return;
     }
 
-    //Check the minimum bounding texture and ensure we are greater than it
-    if (gl_FragCoord.z < texelFetch(depthTex, ivec2(gl_FragCoord.xy), 0).r) {
+    ivec2 pixel = ivec2(gl_FragCoord.xy);
+    bool sableFace = uSableNearLod != 0 && (interData.x & 128u) != 0u;
+    if (sableGhostPass != sableFace) discard;
+    if (!sableGhostPass && gl_FragCoord.z < texelFetch(depthTex, pixel, 0).r) {
         discard;
         return;
+    }
+    if (sableGhostPass) {
+        vec2 uvDepth = gl_FragCoord.xy * uSableInvLodViewportSize;
+        ivec2 sourcePixel = uSableSourceViewport.xy + ivec2(uvDepth * vec2(uSableSourceViewport.zw));
+        ivec2 lastPixel = textureSize(sableVanillaDepth, 0) - 1;
+        float vanillaDepth = texelFetch(sableVanillaDepth, clamp(sourcePixel, ivec2(0), lastPixel), 0).r;
+        if (vanillaDepth < 1.0) {
+            vec2 ndc = uvDepth * 2.0 - 1.0;
+            vec4 clip = uSableToVanillaProjection * vec4(ndc, gl_FragCoord.z * 2.0 - 1.0, 1.0);
+            // Compare in vanilla depth space. A small bias keeps coplanar vanilla faces in front.
+            if (clip.w <= 0.0 || clip.z / clip.w * 0.5 + 0.5 >= vanillaDepth - 1e-7) discard;
+        }
     }
 
 

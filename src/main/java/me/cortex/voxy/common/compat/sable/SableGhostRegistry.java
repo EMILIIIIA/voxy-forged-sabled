@@ -45,6 +45,24 @@ import java.util.concurrent.ConcurrentHashMap;
  * {@code me.cortex.voxy.client.compat.sable}.</p>
  */
 public final class SableGhostRegistry {
+    // Mapper leaves the low 27 bits free, and mipping preserves the selected voxel.
+    public static final long GHOST_VOXEL_BIT = 1L;
+
+    public static boolean hasGhostsNear(WorldEngine engine, double cameraX, double cameraZ, int radiusChunks) {
+        var registry = REGISTRIES.get(engine);
+        if (registry == null || !registry.hasGhosts) return false;
+        int cx = (int) Math.floor(cameraX) >> 4;
+        int cz = (int) Math.floor(cameraZ) >> 4;
+        synchronized (registry.lock) {
+            for (long key : registry.sections.keySet()) {
+                if (Math.abs(unkeyX(key) - cx) <= radiusChunks && Math.abs(unkeyZ(key) - cz) <= radiusChunks) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static final Map<WorldEngine, SableGhostRegistry> REGISTRIES = new ConcurrentHashMap<>();
 
     /**
@@ -122,7 +140,7 @@ public final class SableGhostRegistry {
             for (final Long2LongMap.Entry entry : ghost.ghost.long2LongEntrySet()) {
                 final int idx = (int) entry.getLongKey();
                 ghost.baseline.put(idx, data[idx]);
-                data[idx] = entry.getLongValue();
+                data[idx] = entry.getLongValue() | GHOST_VOXEL_BIT;
             }
             section.lvl0NonAirCount = countNonAir(data);
             this.mergedSections++;
@@ -298,7 +316,7 @@ public final class SableGhostRegistry {
                 if (!knownBaseline.containsKey(idx)) {
                     additions.put(idx, level0[idx]);
                 }
-                level0[idx] = entry.getLongValue();
+                level0[idx] = entry.getLongValue() | GHOST_VOXEL_BIT;
             }
             // Only touch the baseline cells that actually changed, so a terrain ingest that ran
             // concurrently keeps the fresh values it recorded.
@@ -364,7 +382,7 @@ public final class SableGhostRegistry {
         final long[] level0 = this.readLevel0(ghost);
         long present = 0;
         for (final Long2LongMap.Entry entry : cells.long2LongEntrySet()) {
-            if (level0[(int) entry.getLongKey()] == entry.getLongValue()) {
+            if ((level0[(int) entry.getLongKey()] & ~GHOST_VOXEL_BIT) == entry.getLongValue()) {
                 present++;
             }
         }
@@ -499,7 +517,7 @@ public final class SableGhostRegistry {
                     final int lx = idx & 15;
                     final int lz = (idx >> 4) & 15;
                     final int ly = (idx >> 8) & 15;
-                    if (full[WorldSection.getIndex(ox + lx, oy + ly, oz + lz)] == cell.getLongValue()) {
+                    if (full[WorldSection.getIndex(ox + lx, oy + ly, oz + lz)] == (cell.getLongValue() | GHOST_VOXEL_BIT)) {
                         present++;
                     }
                 }
