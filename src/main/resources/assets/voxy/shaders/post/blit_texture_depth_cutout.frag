@@ -3,6 +3,9 @@
 layout(binding = 0) uniform sampler2D depthTex;
 layout(location = 1) uniform mat4 invProjMat;
 layout(location = 2) uniform mat4 projMat;
+#ifdef SABLE_GHOST_DEPTH_ONLY
+layout(binding = 1) uniform usampler2D sableStencilTex;
+#endif
 
 #ifdef EMIT_COLOUR
 layout(binding = 3) uniform sampler2D colourTex;
@@ -33,7 +36,16 @@ float projDepth(vec3 pos) {
 }
 
 void main() {
+#ifdef SABLE_GHOST_DEPTH_ONLY
+    ivec2 lodSize = textureSize(depthTex, 0);
+    ivec2 pixel = clamp(ivec2(UV * vec2(lodSize)), ivec2(0), lodSize - 1);
+    // Bit 1 marks a visible Sable fragment. A clear bit 0 means it replaced scene colour.
+    // Over sky the pack can keep reading the regular Voxy depth, including faraway structures.
+    if ((texelFetch(sableStencilTex, pixel, 0).r & 3u) != 2u) discard;
+    float depth = texelFetch(depthTex, pixel, 0).r;
+#else
     float depth = texture(depthTex, UV.xy).r;
+#endif
     if (depth == 0.0f || depth == 1.0f) {
         discard;
     }

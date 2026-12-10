@@ -17,7 +17,7 @@ Voxy Forged Sabled 是面向 **Minecraft 1.21.1 / NeoForge** 的 Voxy 分支。�
 ## 安装与升级
 
 1. 退出游戏，备份现有的 Voxy JAR。
-2. 将运行用的 `voxy-1.1.2.jar` 放进实例的 `mods`，同一个实例只保留一个 Voxy JAR。
+2. 将运行用的 `voxy-1.1.3.jar` 放进实例的 `mods`，同一个实例只保留一个 Voxy JAR。
 3. 进世界后靠近要记录的飞机，等 Sable 同步船体及移动部件，再飞远观察交接。
 
 从旧版升级时，已冻结的历史快照会继续使用当时保存的几何。回到结构附近重新抓拍，新快照就会使用当前的模型和材质规则。
@@ -29,7 +29,7 @@ Voxy Forged Sabled 是面向 **Minecraft 1.21.1 / NeoForge** 的 Voxy 分支。�
 - **Aeronautics 螺旋桨**保留实际桨叶方块，在静态 LOD 中对齐到最近的方块朝向。其他装配体通常保留抓拍时的角度，并按体素网格近似。
 - **Create 流体管道**根据开口方向烘焙连接件。Create、Copycats+ 和 Simulated Copycats 的伪装方块用原始模型和保存的材质烘焙。
 
-LOD 快照是静态的。极远处会简化薄片和小型部件；流体动画、实体附件和依赖实时渲染器的特效可能没有对应的 LOD。Iris 视距内接管需要能访问当前场景的深度纹理。
+LOD 快照是静态的。极远处会简化薄片和小型部件；流体动画、实体附件和依赖实时渲染器的特效可能没有对应的 LOD。Iris 视距内接管需要能访问当前场景的深度纹理。 启用光影升频时，视距内接管使用光影实际绘制的深度区域。Sable 结构的 LOD 遇到缺失的天空光数据时，会使用露天快照的近似值。
 
 ## 配置和命令
 
@@ -59,7 +59,7 @@ LOD 快照是静态的。极远处会简化薄片和小型部件；流体动画�
 .\gradlew.bat build
 ```
 
-Linux 或 macOS 使用 `./gradlew build`。产物位于 `build/libs/voxy-1.1.2.jar`。Sable API 参考 JAR 用于编译；运行时由玩家自己的模组实例提供。
+Linux 或 macOS 使用 `./gradlew build`。产物位于 `build/libs/voxy-1.1.3.jar`。Sable API 参考 JAR 用于编译；运行时由玩家自己的模组实例提供。
 
 反馈渲染问题时，请附上 Minecraft、NeoForge、Sable、Create 和 Iris 版本、模拟距离、渲染距离以及相关日志。若启用光影，请注明光影包名称。
 

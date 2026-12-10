@@ -19,6 +19,7 @@ import me.cortex.voxy.client.core.rendering.util.SharedIndexBuffer;
 import me.cortex.voxy.client.core.rendering.util.UploadStream;
 import me.cortex.voxy.client.config.VoxyConfig;
 import me.cortex.voxy.common.Logger;
+import me.cortex.voxy.common.compat.sable.SableGhostRegistry;
 import me.cortex.voxy.common.world.WorldEngine;
 import net.minecraft.client.Minecraft;
 import me.cortex.voxy.client.core.rendering.ChunkBoundRenderer;
@@ -186,7 +187,9 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         float seaLevel = (VoxyConfig.CONFIG.waterFix && level != null) ? level.getSeaLevel() : 0.0f;
         MemoryUtil.memPutFloat(ptr, seaLevel); ptr += 4;
         MemoryUtil.memPutInt(ptr, viewport.sableVanillaDepthTexture != 0 ? 1 : 0); ptr += 4;
-        ptr += 12; // std140: the projection matrix starts at byte 128.
+        int sableSkyLight = level != null && level.dimensionType().hasSkyLight() ? SableGhostRegistry.GHOST_LIGHT : 0;
+        MemoryUtil.memPutInt(ptr, sableSkyLight); ptr += 4;
+        ptr += 8; // std140: the projection matrix starts at byte 128.
         if (viewport.sableVanillaDepthTexture != 0) {
             new Matrix4f(viewport.vanillaProjection).mul(new Matrix4f(viewport.projection).invert())
                     .getToAddress(ptr);

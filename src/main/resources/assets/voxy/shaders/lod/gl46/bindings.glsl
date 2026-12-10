@@ -9,6 +9,7 @@ layout(binding = 0, std140) uniform SceneUniform {
     float uCurveFix;    // 1.0 = fixed curve (seamless + camera-relative), 0.0 = original curve (toggled via /voxy curvefix)
     float uSeaLevel;    // the dimension's sea level (world Y); LOD fluid surfaces are snapped onto it, 0.0 = disabled
     int uSableNearLod;
+    uint uSableFallbackSkyLight;
     mat4 uSableToVanillaProjection;
     ivec4 uSableSourceViewport;
     vec2 uSableInvLodViewportSize;

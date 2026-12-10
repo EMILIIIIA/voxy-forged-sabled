@@ -15,7 +15,6 @@ import me.cortex.voxy.client.core.rendering.util.DownloadStream;
 import me.cortex.voxy.common.util.TrackedObject;
 import org.joml.Matrix4f;
 import org.lwjgl.opengl.GL30;
-import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 
 import java.util.List;
@@ -41,7 +40,6 @@ import static org.lwjgl.opengl.GL42.GL_NOTEQUAL;
 import static org.lwjgl.opengl.GL42.glDepthFunc;
 import static org.lwjgl.opengl.GL42.*;
 import static org.lwjgl.opengl.GL45.glClearNamedFramebufferfi;
-import static org.lwjgl.opengl.GL45.glClearNamedFramebufferfv;
 import static org.lwjgl.opengl.GL45.glGetNamedFramebufferAttachmentParameteri;
 import static org.lwjgl.opengl.GL45C.glBindTextureUnit;
 
@@ -57,6 +55,8 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
     private final FullscreenBlit depthMaskBlit = new FullscreenBlit("voxy:post/fullscreen2.vert", "voxy:post/noop.frag");
     private final FullscreenBlit depthSetBlit = new FullscreenBlit("voxy:post/fullscreen2.vert", "voxy:post/depth0.frag");
     private final FullscreenBlit depthCopy = new FullscreenBlit("voxy:post/fullscreen2.vert", "voxy:post/depth_copy.frag");
+
+    private FullscreenBlit sableDepthCoverage;
 
     public final DepthFramebuffer fb = new DepthFramebuffer(GL_DEPTH24_STENCIL8);
 
@@ -121,7 +121,14 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
     }
 
     protected void initDepthStencil(int sourceFrameBuffer, int targetFb, int srcWidth, int srcHeight,
-                                    int width, int height, boolean sableNearLod) {
+                                    Viewport<?> viewport) {
+        if (viewport.sableVanillaDepthTexture != 0) {
+            this.initSableDepthStencil(targetFb, viewport);
+            return;
+        }
+
+        int width = viewport.width;
+        int height = viewport.height;
         glClearNamedFramebufferfi(targetFb, GL_DEPTH_STENCIL, 0, 1.0f, 1);
         // using blit to copy depth from mismatched depth formats is not portable so instead a full screen pass is performed for a depth copy
         // the mismatched formats in this case is the d32 to d24s8
@@ -159,21 +166,44 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
         glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
         glStencilFunc(GL_EQUAL, 0, 0xFF);
 
-        if (sableNearLod) {
-            // Keep vanilla coverage in stencil bit 0 and leave depth open for the Sable-only
-            // draw. Its fragment shader tests the original depth in vanilla projection space.
-            glDepthMask(true);
-            try (var stack = MemoryStack.stackPush()) {
-                glClearNamedFramebufferfv(targetFb, GL_DEPTH, 0, stack.floats(1.0f));
-            }
-        } else {
-            this.depthSetBlit.blit();
-        }
+        this.depthSetBlit.blit();
 
         glDepthFunc(GL_LEQUAL);
         glColorMask(true,true,true,true);
 
         //Make voxy terrain render only where there isnt mc terrain
+        glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+        glStencilFunc(GL_EQUAL, 1, 1);
+    }
+
+    private void initSableDepthStencil(int targetFb, Viewport<?> viewport) {
+        if (this.sableDepthCoverage == null) {
+            this.sableDepthCoverage = new FullscreenBlit(
+                    "voxy:post/fullscreen2.vert", "voxy:post/sable_depth_coverage.frag");
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, targetFb);
+        glDepthMask(true);
+        glStencilMask(0xFF);
+        glClearNamedFramebufferfi(targetFb, GL_DEPTH_STENCIL, 0, 1.0f, 1);
+
+        // Mark the exact pixels where the scene already has terrain. Keep the depth buffer open
+        // for the Sable pass, which tests against the same scene-depth pixels in its shader.
+        glColorMask(false, false, false, false);
+        glDisable(GL_DEPTH_TEST);
+        glEnable(GL_STENCIL_TEST);
+        glStencilFunc(GL_ALWAYS, 0, 1);
+        glStencilMask(1);
+        glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+        this.sableDepthCoverage.bind();
+        glBindTextureUnit(0, viewport.sableVanillaDepthTexture);
+        glBindSampler(0, DEPTH_SAMPLER);
+        var source = viewport.sableSourceViewport;
+        glUniform4i(1, source.x, source.y, source.z, source.w);
+        this.sableDepthCoverage.blit();
+
+        glColorMask(true, true, true, true);
+        glDepthFunc(GL_LEQUAL);
+        glStencilMask(0xFF);
         glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
         glStencilFunc(GL_EQUAL, 1, 1);
     }
@@ -235,6 +265,9 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
         this.depthMaskBlit.delete();
         this.depthSetBlit.delete();
         this.depthCopy.delete();
+        if (this.sableDepthCoverage != null) {
+            this.sableDepthCoverage.delete();
+        }
         super.free0();
     }
 

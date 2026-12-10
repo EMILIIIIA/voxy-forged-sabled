@@ -1,6 +1,7 @@
 package me.cortex.voxy.client.core;
 
 import me.cortex.voxy.client.core.gl.GlBuffer;
+import me.cortex.voxy.client.core.gl.GlTexture;
 import me.cortex.voxy.client.core.model.ModelBakerySubsystem;
 import me.cortex.voxy.client.core.rendering.Viewport;
 import me.cortex.voxy.client.core.rendering.hierachical.AsyncNodeManager;
@@ -19,6 +20,8 @@ import java.util.List;
 import java.util.function.BooleanSupplier;
 
 import static org.lwjgl.opengl.GL11.GL_DEPTH_BUFFER_BIT;
+import static org.lwjgl.opengl.GL33C.glBindSampler;
+import static org.lwjgl.opengl.GL43C.GL_DEPTH_STENCIL_TEXTURE_MODE;
 import static org.lwjgl.opengl.GL30C.*;
 import static org.lwjgl.opengl.GL31.GL_UNIFORM_BUFFER;
 import static org.lwjgl.opengl.GL45C.*;
@@ -26,6 +29,9 @@ import static org.lwjgl.opengl.GL45C.*;
 public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
     private final IrisVoxyRenderPipelineData data;
     private final FullscreenBlit depthBlit = new FullscreenBlit("voxy:post/blit_texture_depth_cutout.frag");
+    private FullscreenBlit sableDepthBlit;
+    private GlTexture sableStencilView;
+
     public final DepthFramebuffer fbTranslucent = new DepthFramebuffer(this.fb.getFormat());
 
     // Draws the far plane over every pixel vanilla terrain covers, once the opaque LODs are down - see
@@ -88,6 +94,12 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
         this.data.thePipeline = null;
 
         this.depthBlit.delete();
+        if (this.sableDepthBlit != null) {
+            this.sableDepthBlit.delete();
+        }
+        if (this.sableStencilView != null) {
+            this.sableStencilView.free();
+        }
         this.fbTranslucent.free();
 
         if (this.shaderDepthHackFixTransformBlit != null) {
@@ -104,6 +116,13 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
     @Override
     public void preSetup(Viewport<?> viewport) {
         super.preSetup(viewport);
+        if (viewport.sableVanillaDepthTexture != 0 && this.data.useViewportDims) {
+            // Upscaling packs can write scene depth into a smaller rectangle of the bound
+            // texture without reducing the GL viewport. Match the regular Iris depth copy.
+            var source = viewport.sableSourceViewport;
+            source.z = Math.min(source.z, viewport.width);
+            source.w = Math.min(source.w, viewport.height);
+        }
         if (this.shaderUniforms != null) {
             //Update the uniforms
             long ptr = UploadStream.INSTANCE.uploadTo(this.shaderUniforms);
@@ -122,7 +141,10 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
             viewport.setScreenSize(window.getWidth(), window.getHeight());
         }
 
-        this.fb.resize(viewport.width, viewport.height);
+        if (this.fb.resize(viewport.width, viewport.height) && this.sableStencilView != null) {
+            this.sableStencilView.free();
+            this.sableStencilView = null;
+        }
         this.fbTranslucent.resize(viewport.width, viewport.height);
 
         if (false) {//TODO: only do this if shader specifies
@@ -136,8 +158,7 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
             srcWidth = viewport.width;
             srcHeight = viewport.height;
         }
-        this.initDepthStencil(sourceFramebuffer, this.fb.framebuffer.id, srcWidth, srcHeight, viewport.width, viewport.height,
-                viewport.sableVanillaDepthTexture != 0);
+        this.initDepthStencil(sourceFramebuffer, this.fb.framebuffer.id, srcWidth, srcHeight, viewport);
         return this.fb.getDepthTex().id;
     }
 
@@ -186,6 +207,8 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
                     this.fbTranslucent.getDepthTex().id, sourceFrameBuffer,
                     viewport, new Matrix4f(viewport.vanillaProjection).mul(viewport.modelView));
             glColorMask(true, true, true, true);
+        } else if (viewport.sableVanillaDepthTexture != 0) {
+            this.publishSableDepth(viewport, sourceFrameBuffer);
         } else {
             // normally disabled by AbstractRenderPipeline but since we are skipping it we do it here
             glDisable(GL_STENCIL_TEST);
@@ -193,6 +216,39 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
         }
     }
 
+
+    private void publishSableDepth(Viewport<?> viewport, int sourceFramebuffer) {
+        // Iris packs can opt out of ordinary LOD depth. An opaque Sable surface can still
+        // replace scene colour in front of terrain, so publish its matching depth at those pixels.
+        if (this.sableDepthBlit == null) {
+            this.sableDepthBlit = new FullscreenBlit("voxy:post/blit_texture_depth_cutout.frag",
+                    shader -> shader.define("SABLE_GHOST_DEPTH_ONLY"));
+        }
+        var depth = this.fb.getDepthTex();
+        if (this.sableStencilView == null) {
+            this.sableStencilView = depth.createView();
+            int viewId = this.sableStencilView.id;
+            glTextureParameteri(viewId, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_STENCIL_INDEX);
+            glTextureParameteri(viewId, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTextureParameteri(viewId, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        }
+
+        var source = viewport.sableSourceViewport;
+        glViewport(source.x, source.y, source.z, source.w);
+        glColorMask(false, false, false, false);
+        glDepthMask(true);
+        glDepthFunc(GL_LEQUAL);
+        glBindSampler(1, 0);
+        glBindTextureUnit(1, this.sableStencilView.id);
+        try {
+            AbstractRenderPipeline.transformBlitDepth(this.sableDepthBlit, depth.id, sourceFramebuffer,
+                    viewport, new Matrix4f(viewport.vanillaProjection).mul(viewport.modelView));
+        } finally {
+            glBindTextureUnit(1, 0);
+            glColorMask(true, true, true, true);
+            glViewport(0, 0, viewport.width, viewport.height);
+        }
+    }
 
     @Override
     public void bindUniforms() {

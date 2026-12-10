@@ -84,6 +84,11 @@ uvec3 makeRemainingAttributes(const in BlockModel model, const in Quad quad, uin
     uvec3 attributes = uvec3(0);
 
     uint lighting = extractLightId(quad);
+    // Opaque faces read neighbour light. Empty sections can supply zero above the stored
+    // terrain. Use the open-sky Sable snapshot fallback for a zero sky-light channel.
+    if (isGhostQuad(quad) && (lighting & 0xFu) == 0u) {
+        lighting |= uSableFallbackSkyLight;
+    }
 
     //Apply model colour tinting
     uint tintColour = model.colourTint;
