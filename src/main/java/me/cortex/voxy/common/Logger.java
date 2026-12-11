@@ -80,6 +80,14 @@ public class Logger {
         LOGGER.warn((INSERT_CLASS?("["+callClsName()+"]: "):"") + Stream.of(args).map(Logger::objToString).collect(Collectors.joining(" ")), throwable);
     }
 
+    public static void debug(String message) {
+        if (SHUTUP || !LOGGER.isDebugEnabled()) {
+            return;
+        }
+        String prefix = INSERT_CLASS ? "[" + callClsName() + "]: " : "";
+        LOGGER.debug(prefix + message);
+    }
+
     public static void info(Object... args) {
         if (SHUTUP||SHUTUP_INFO) {
             return;

@@ -70,14 +70,6 @@ final class SableBaker {
     private static final int ATTACHMENT_LIMIT = 128;
     private static final int ATTACHMENT_BLOCK_LIMIT = 8192;
     private static long nextAttachmentScan;
-    private static final Vector3d TMP = new Vector3d();
-    private static final Vector3d[] CORNERS = new Vector3d[8];
-
-    static {
-        for (int i = 0; i < CORNERS.length; i++) {
-            CORNERS[i] = new Vector3d();
-        }
-    }
 
     private static WorldEngine engine;
     private static int biomeId = -1;
@@ -123,7 +115,6 @@ final class SableBaker {
         double[] latestSwivelPose;
         boolean present = true;
         double offsetX;
-        double offsetY;
         double offsetZ;
         boolean offsetKnown;
         boolean tooBig;
@@ -784,14 +775,13 @@ final class SableBaker {
         }
         final Mapper mapper = engine.getMapper();
         final int biome = resolveBiomeId(mapper);
-        final SableGhostRegistry.ShipBakeBuilder builder = new SableGhostRegistry.ShipBakeBuilder();
 
         if (!tracked.offsetKnown) {
             resolvePlotOffset(plot, pose, subLevel.boundingBox(), tracked);
         }
 
         final int maxBlocks = Math.max(1024, VoxyConfig.CONFIG.sableMaxBlocksPerShip);
-        final BakeCursor cursor = new BakeCursor(builder, mapper, biome, pose, tracked, maxBlocks);
+        final BakeCursor cursor = new BakeCursor(mapper, pose, tracked, maxBlocks);
 
         int chunksRead = 0;
         int holdersSeen = 0;
@@ -881,6 +871,9 @@ final class SableBaker {
             return false;
         }
 
+        final SableGhostRegistry.ShipBake bake = cursor.voxels.build(biome);
+        if (bake.cellCount() == 0) return false;
+
         registerBearings(tracked, cursor.bearings);
         discoverPlotAttachments(subLevel, subLevel.getLevel().getGameTime());
         if (cursor.swivelCells != null) {
@@ -888,7 +881,6 @@ final class SableBaker {
             tracked.latestSwivelTransform = SableAttachments.plotTransform(pose, tracked.offsetX, tracked.offsetZ);
             tracked.latestSwivelPose = poseArray(pose);
         }
-        final SableGhostRegistry.ShipBake bake = builder.build();
         double[] previousPose = tracked.cachedPose;
         tracked.cachedBake = bake;
         tracked.cachedPose = poseArray(pose);
@@ -958,75 +950,51 @@ final class SableBaker {
         return false;
     }
 
-    /** Shared mutable state for one structure bake, so the per-chunk work stays allocation free. */
+    /** Shared state for converting a structure's plot chunks into a single baked snapshot. */
     private static final class BakeCursor {
-        final SableGhostRegistry.ShipBakeBuilder builder;
+        final SableVoxelizer voxels = new SableVoxelizer();
         final Mapper mapper;
-        final int biomeId;
         final Pose3dc pose;
-        final Tracked tracked;
+        final double offsetX;
+        final double offsetZ;
         final int maxBlocks;
+        final List<BlockEntity> bearings = new ArrayList<>();
+        final List<SableAttachments.Cell> swivelCells;
+        final Vector3d center = new Vector3d();
         int blocks;
         int sections;
         boolean overflow;
-        final List<BlockEntity> bearings = new ArrayList<>();
-        final List<SableAttachments.Cell> swivelCells;
         int minX = Integer.MAX_VALUE;
         int minY = Integer.MAX_VALUE;
         int minZ = Integer.MAX_VALUE;
         int maxX = Integer.MIN_VALUE;
-        final org.joml.Vector3d posePos;
-        final org.joml.Vector3d rotPoint;
-        final org.joml.Vector3d scale;
-        final org.joml.Quaterniond invOrientation;
-        final boolean axisAligned;
-        final org.joml.Vector3d scratch = new org.joml.Vector3d();
         int maxY = Integer.MIN_VALUE;
         int maxZ = Integer.MIN_VALUE;
 
-        BakeCursor(final SableGhostRegistry.ShipBakeBuilder builder, final Mapper mapper, final int biomeId,
-                   final Pose3dc pose, final Tracked tracked, final int maxBlocks) {
-            this.builder = builder;
+        BakeCursor(Mapper mapper, Pose3dc pose, Tracked tracked, int maxBlocks) {
             this.mapper = mapper;
-            this.biomeId = biomeId;
             this.pose = pose;
-            this.tracked = tracked;
+            this.offsetX = tracked.offsetX;
+            this.offsetZ = tracked.offsetZ;
             this.maxBlocks = maxBlocks;
             this.swivelCells = tracked.swivel ? new ArrayList<>() : null;
-            this.posePos = new org.joml.Vector3d(pose.position());
-            this.rotPoint = new org.joml.Vector3d(pose.rotationPoint());
-            this.scale = new org.joml.Vector3d(pose.scale());
-            this.invOrientation = new org.joml.Quaterniond(pose.orientation()).invert();
-            this.axisAligned = Math.abs(this.invOrientation.w) > 0.9999;
         }
 
-        void track(final int x, final int y, final int z) {
-            if (x < this.minX) this.minX = x;
-            if (y < this.minY) this.minY = y;
-            if (z < this.minZ) this.minZ = z;
-            if (x > this.maxX) this.maxX = x;
-            if (y > this.maxY) this.maxY = y;
-            if (z > this.maxZ) this.maxZ = z;
-        }
+        void addBlock(int x, int y, int z, int blockId) {
+            this.center.set(x + this.offsetX + 0.5, y + 0.5, z + this.offsetZ + 0.5);
+            this.pose.transformPosition(this.center, this.center);
+            if (!this.center.isFinite()) return;
+            this.voxels.add(this.center, blockId);
 
-        /**
-         * Tests a world-space point against the block's real (rotated) volume in plot space.
-         * Inverse of the render transform: local = rotationPoint + R^-1 * (world - position) / scale.
-         */
-        boolean insideBlock(final double wx, final double wy, final double wz,
-                            final double blockX, final double blockY, final double blockZ) {
-            final org.joml.Vector3d v = this.scratch.set(wx - this.posePos.x, wy - this.posePos.y, wz - this.posePos.z);
-            this.invOrientation.transform(v);
-            final double sx = this.scale.x == 0.0 ? 1.0 : this.scale.x;
-            final double sy = this.scale.y == 0.0 ? 1.0 : this.scale.y;
-            final double sz = this.scale.z == 0.0 ? 1.0 : this.scale.z;
-            final double lx = this.rotPoint.x + v.x / sx;
-            final double ly = this.rotPoint.y + v.y / sy;
-            final double lz = this.rotPoint.z + v.z / sz;
-            final double eps = 1.0E-4;
-            return lx >= blockX - eps && lx <= blockX + 1.0 + eps
-                    && ly >= blockY - eps && ly <= blockY + 1.0 + eps
-                    && lz >= blockZ - eps && lz <= blockZ + 1.0 + eps;
+            int wx = Mth.floor(this.center.x);
+            int wy = Mth.floor(this.center.y);
+            int wz = Mth.floor(this.center.z);
+            this.minX = Math.min(this.minX, wx);
+            this.minY = Math.min(this.minY, wy);
+            this.minZ = Math.min(this.minZ, wz);
+            this.maxX = Math.max(this.maxX, wx);
+            this.maxY = Math.max(this.maxY, wy);
+            this.maxZ = Math.max(this.maxZ, wz);
         }
     }
 
@@ -1069,96 +1037,12 @@ final class SableBaker {
                                 : cursor.mapper.getIdForAppearance(dynamicAppearance);
                         int bx = chunkBlockX + x, by = sectionY + y, bz = chunkBlockZ + z;
                         if (cursor.swivelCells != null) cursor.swivelCells.add(new SableAttachments.Cell(new net.minecraft.core.BlockPos(bx, by, bz), blockId));
-                        emitBlock(cursor, bx, by, bz, blockId);
+                        cursor.addBlock(bx, by, bz, blockId);
                     }
                 }
             }
         }
         return true;
-    }
-
-    private static void emitBlock(final BakeCursor cursor, final int blockX, final int blockY, final int blockZ,
-                                  final int blockId) {
-        final SableGhostRegistry.ShipBakeBuilder builder = cursor.builder;
-        final int biomeId = cursor.biomeId;
-        final Pose3dc pose = cursor.pose;
-        final Tracked tracked = cursor.tracked;
-        final double ox = tracked.offsetX;
-        final double oy = tracked.offsetY;
-        final double oz = tracked.offsetZ;
-
-        // World-space bounds of the rotated block cube.
-        int i = 0;
-        for (int dx = 0; dx < 2; dx++) {
-            for (int dy = 0; dy < 2; dy++) {
-                for (int dz = 0; dz < 2; dz++) {
-                    TMP.set(blockX + ox + dx, blockY + oy + dy, blockZ + oz + dz);
-                    pose.transformPosition(TMP, CORNERS[i++]);
-                }
-            }
-        }
-        double minX = Double.MAX_VALUE;
-        double minY = Double.MAX_VALUE;
-        double minZ = Double.MAX_VALUE;
-        double maxX = -Double.MAX_VALUE;
-        double maxY = -Double.MAX_VALUE;
-        double maxZ = -Double.MAX_VALUE;
-        for (final Vector3d corner : CORNERS) {
-            minX = Math.min(minX, corner.x);
-            minY = Math.min(minY, corner.y);
-            minZ = Math.min(minZ, corner.z);
-            maxX = Math.max(maxX, corner.x);
-            maxY = Math.max(maxY, corner.y);
-            maxZ = Math.max(maxZ, corner.z);
-        }
-        final int x0 = Mth.floor(minX);
-        final int y0 = Mth.floor(minY);
-        final int z0 = Mth.floor(minZ);
-        final int x1 = Mth.floor(maxX - 1.0E-7);
-        final int y1 = Mth.floor(maxY - 1.0E-7);
-        final int z1 = Mth.floor(maxZ - 1.0E-7);
-        final long volume = (long) (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1);
-        cursor.track(x0, y0, z0);
-        cursor.track(x1, y1, z1);
-        if (volume <= 1) {
-            // Axis aligned (or rotated by a multiple of 90 degrees): the block covers exactly one
-            // cell, no dilation at all.
-            builder.add(x0, y0, z0, blockId, biomeId);
-            return;
-        }
-        if (cursor.axisAligned) {
-            // Nearly axis aligned: one cell, at the block's centre. Filling the whole bounding box
-            // here is what made one-block-thick wings render two cells thick.
-            builder.add(Mth.floor((minX + maxX) * 0.5), Mth.floor((minY + maxY) * 0.5),
-                    Mth.floor((minZ + maxZ) * 0.5), blockId, biomeId);
-            return;
-        }
-        // Rotated: test the candidate cells against the block's real (rotated) volume instead of
-        // filling its bounding box. A thin wing then becomes a one-cell-thick diagonal instead of
-        // a two-cell-thick slab.
-        if (volume > 27) {
-            builder.add(Mth.floor((minX + maxX) * 0.5), Mth.floor((minY + maxY) * 0.5),
-                    Mth.floor((minZ + maxZ) * 0.5), blockId, biomeId);
-            return;
-        }
-        int emitted = 0;
-        for (int x = x0; x <= x1; x++) {
-            for (int y = y0; y <= y1; y++) {
-                for (int z = z0; z <= z1; z++) {
-                    if (cursor.insideBlock(x + 0.5, y + 0.5, z + 0.5,
-                            blockX + ox, blockY + oy, blockZ + oz)) {
-                        builder.add(x, y, z, blockId, biomeId);
-                        emitted++;
-                    }
-                }
-            }
-        }
-        if (emitted == 0) {
-            // Fully covered by no cell centre (very thin sliver): fall back to the closest cell so
-            // the block is not dropped.
-            builder.add(Mth.floor((minX + maxX) * 0.5), Mth.floor((minY + maxY) * 0.5),
-                    Mth.floor((minZ + maxZ) * 0.5), blockId, biomeId);
-        }
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1194,12 +1078,10 @@ final class SableBaker {
 
         if (localError < globalError) {
             tracked.offsetX = -min.getMinBlockX();
-            tracked.offsetY = 0.0;
             tracked.offsetZ = -min.getMinBlockZ();
             Logger.info("[Voxy] Sable LOD: plot at " + min + " uses plot-local block coordinates");
         } else {
             tracked.offsetX = 0.0;
-            tracked.offsetY = 0.0;
             tracked.offsetZ = 0.0;
         }
     }
@@ -1207,8 +1089,8 @@ final class SableBaker {
     private static double horizontalError(final Pose3dc pose, final double x, final double z,
                                           final double offsetX, final double offsetZ,
                                           final Vector3d expected) {
-        TMP.set(x + offsetX, 0.0, z + offsetZ);
-        final Vector3d world = pose.transformPosition(TMP, new Vector3d());
+        final Vector3d point = new Vector3d(x + offsetX, 0.0, z + offsetZ);
+        final Vector3d world = pose.transformPosition(point, point);
         final double dx = world.x - expected.x;
         final double dz = world.z - expected.z;
         return Math.sqrt(dx * dx + dz * dz);

@@ -605,7 +605,7 @@ public class NodeManager {
 
             if (this.nodeData.getNodeGeometry(nodeId) == NULL_GEOMETRY_ID) {
                 //throw new IllegalStateException("leaf nodes must have geometry");
-                Logger.error("Transforming inner node to leaf node while it has null geometry");
+                Logger.debug("Transforming inner node to leaf node while it has null geometry");
                 if (!this.nodeData.isNodeGeometryInFlight(nodeId)) {
                     if ((this.watcher.get(pos) & UPDATE_TYPE_BLOCK_BIT) != 0) {
                         throw new IllegalStateException("Watcher was already watching for geometry update, but geometry was null");
@@ -617,7 +617,7 @@ public class NodeManager {
                 }
                 //Set the geometry to EMPTY while the geometry update request is executing
                 //throw new IllegalStateException();
-                Logger.error("Setting geometry to EMPTY while request is inflight");
+                Logger.debug("Setting geometry to EMPTY while request is inflight");
                 //TODO: figure out a better way to mark this for tracing verificaction and like less confusion
                 // (instead of like EMPTY_GEOMETRY_ID do like INFLIGHT_GEOMETRY_ID)
                 this.nodeData.setNodeGeometry(nodeId, EMPTY_GEOMETRY_ID);

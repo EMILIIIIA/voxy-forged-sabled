@@ -8,8 +8,6 @@ import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.common.compat.BlockEntityLodOverrides;
 import me.cortex.voxy.common.compat.LodBlockAppearance;
 import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
-import it.unimi.dsi.fastutil.longs.Long2DoubleOpenHashMap;
-import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import net.minecraft.world.level.block.Rotation;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
@@ -18,7 +16,6 @@ import me.cortex.voxy.common.compat.sable.SableGhostRegistry;
 import me.cortex.voxy.common.world.other.Mapper;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
-import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate.StructureBlockInfo;
@@ -277,61 +274,23 @@ final class SableAttachments {
         return new Vector3d(v.getX(), v.getY(), v.getZ());
     }
 
-    /** Rasterize rotated unit cubes by inverse sampling. The centre fallback preserves thin parts. */
     static SableGhostRegistry.ShipBake voxelize(List<Cell> cells, Matrix4x3d world, int biome) {
         return voxelize(cells, world, biome, null);
     }
 
     static SableGhostRegistry.ShipBake voxelize(List<Cell> cells, Matrix4x3d world, int biome, Mapper mapper) {
-        var builder = new SableGhostRegistry.ShipBakeBuilder();
-        if (!world.isFinite() || Math.abs(world.determinant()) < 1.0e-8) return builder.build();
-        var inverse = new Matrix4x3d(world).invert();
-        var point = new Vector3d();
-        var voxels = new Long2IntOpenHashMap();
-        var scores = new Long2DoubleOpenHashMap();
-        scores.defaultReturnValue(Double.POSITIVE_INFINITY);
+        var voxels = new SableVoxelizer();
+        if (!world.isFinite() || Math.abs(world.determinant()) < 1.0e-8) return voxels.build(biome);
+        var center = new Vector3d();
         var rotatedIds = new Int2IntOpenHashMap();
         for (var cell : cells) {
-            int blockId = mapper == null ? cell.id() : rotatedIds.computeIfAbsent(cell.id(), id -> safeRotatedBlockId(mapper, world, id));
-            int px = cell.pos().getX(), py = cell.pos().getY(), pz = cell.pos().getZ();
-            double minX = Double.POSITIVE_INFINITY, minY = minX, minZ = minX;
-            double maxX = Double.NEGATIVE_INFINITY, maxY = maxX, maxZ = maxX;
-            for (int i = 0; i < 8; i++) {
-                world.transformPosition(point.set(px + (i & 1), py + ((i >> 1) & 1), pz + ((i >> 2) & 1)));
-                minX = Math.min(minX, point.x); maxX = Math.max(maxX, point.x);
-                minY = Math.min(minY, point.y); maxY = Math.max(maxY, point.y);
-                minZ = Math.min(minZ, point.z); maxZ = Math.max(maxZ, point.z);
-            }
-            int x0 = Mth.floor(minX), y0 = Mth.floor(minY), z0 = Mth.floor(minZ);
-            int x1 = Mth.floor(maxX - 1e-7), y1 = Mth.floor(maxY - 1e-7), z1 = Mth.floor(maxZ - 1e-7);
-            boolean emitted = false;
-            if ((long) (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) <= 64) {
-                for (int x = x0; x <= x1; x++) for (int y = y0; y <= y1; y++) for (int z = z0; z <= z1; z++) {
-                    inverse.transformPosition(point.set(x + 0.5, y + 0.5, z + 0.5));
-                    if (point.x >= px && point.x < px + 1 && point.y >= py && point.y < py + 1
-                            && point.z >= pz && point.z < pz + 1) {
-                        long key = BlockPos.asLong(x, y, z);
-                        double score = point.distanceSquared(px + 0.5, py + 0.5, pz + 0.5);
-                        if (score < scores.get(key) || (score == scores.get(key) && blockId < voxels.get(key))) {
-                            scores.put(key, score);
-                            voxels.put(key, blockId);
-                        }
-                        emitted = true;
-                    }
-                }
-            }
-            if (!emitted) {
-                world.transformPosition(point.set(px + 0.5, py + 0.5, pz + 0.5));
-                long key = BlockPos.asLong(Mth.floor(point.x), Mth.floor(point.y), Mth.floor(point.z));
-                // A fallback for a thin rotated cell must not replace an adjacent sample.
-                voxels.putIfAbsent(key, blockId);
-            }
+            int blockId = mapper == null ? cell.id()
+                    : rotatedIds.computeIfAbsent(cell.id(), id -> safeRotatedBlockId(mapper, world, id));
+            var pos = cell.pos();
+            world.transformPosition(center.set(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5));
+            voxels.add(center, blockId);
         }
-        for (var voxel : voxels.long2IntEntrySet()) {
-            long key = voxel.getLongKey();
-            builder.add(BlockPos.getX(key), BlockPos.getY(key), BlockPos.getZ(key), voxel.getIntValue(), biome);
-        }
-        return builder.build();
+        return voxels.build(biome);
     }
 
     private static int safeRotatedBlockId(Mapper mapper, Matrix4x3d world, int id) {
