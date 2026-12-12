@@ -67,18 +67,18 @@ public class PerThreadContextExecutor extends TrackedObject {
 
     boolean run() {
         this.currentRunning.incrementAndGet();
-        if (!this.isLive) {
-            this.currentRunning.decrementAndGet();
-            this.exceptionHandler.accept(new IllegalStateException("Executor is in shutdown"));
-            return false;
-        }
-        var ctx = this.contexts.computeIfAbsent(THREAD_CTX.get(), this.contextFactory);
         try {
+            if (!this.isLive) {
+                this.exceptionHandler.accept(new IllegalStateException("Executor is in shutdown"));
+                return false;
+            }
+            var ctx = this.contexts.computeIfAbsent(THREAD_CTX.get(), this.contextFactory);
             ctx.execute.run();
         } catch (Exception e) {
             this.exceptionHandler.accept(e);
+        } finally {
+            this.currentRunning.decrementAndGet();
         }
-        this.currentRunning.decrementAndGet();
         return true;
     }
 
@@ -88,7 +88,7 @@ public class PerThreadContextExecutor extends TrackedObject {
         }
         this.isLive = false;
         while (this.currentRunning.get() != 0) {
-            Thread.onSpinWait();//TODO: maybe add a sleep or something
+            java.util.concurrent.locks.LockSupport.parkNanos(100_000L);
         }
         for (var ctx : this.contexts.clear()) {
             ctx.cleanup.run();

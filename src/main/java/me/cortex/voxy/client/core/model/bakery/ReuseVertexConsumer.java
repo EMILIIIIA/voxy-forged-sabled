@@ -81,6 +81,10 @@ public final class ReuseVertexConsumer implements VertexConsumer {
     }
 
     public ReuseVertexConsumer quad(BakedQuad quad, int metadata) {
+        return quad(quad, metadata, null);
+    }
+
+    ReuseVertexConsumer quad(BakedQuad quad, int metadata, org.joml.Matrix4f transform) {
         // MC 1.21.1: BakedQuad API changed - shade() → isShade(), sprite() → getSprite()
         this.anyShaded |= quad.isShade();
         // MC 1.21.1: MipmapStrategy check removed - darkened textures not detected
@@ -100,7 +104,12 @@ public final class ReuseVertexConsumer implements VertexConsumer {
             float u = Float.intBitsToFloat(vertices[base + 4]);
             float v = Float.intBitsToFloat(vertices[base + 5]);
 
-            this.addVertex(x, y, z);
+            if (transform == null) {
+                this.addVertex(x, y, z);
+            } else {
+                var pos = transform.transformPosition(new org.joml.Vector3f(x, y, z));
+                this.addVertex(pos.x, pos.y, pos.z);
+            }
             this.setUv(u, v);
             this.meta(metadata);
         }

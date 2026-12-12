@@ -69,9 +69,14 @@ public class ModelFactory {
 
     //TODO: replace the fluid BlockState with a client model id integer of the fluidState, requires looking up
     // the fluid state in the mipper
-    private record ModelEntry(ColourDepthTextureData down, ColourDepthTextureData up, ColourDepthTextureData north, ColourDepthTextureData south, ColourDepthTextureData west, ColourDepthTextureData east, int fluidBlockStateId, int tintingColour) {
-        public ModelEntry(ColourDepthTextureData[] textures, int fluidBlockStateId, int tintingColour) {
-            this(textures[0], textures[1], textures[2], textures[3], textures[4], textures[5], fluidBlockStateId, tintingColour);
+    // Equal pixels alone are insufficient for the local material and Iris paths. Keep
+    // block identity only where a later biome lookup actually needs the material state.
+    private record RenderTraits(RenderType layer, boolean shaded, boolean darkened, boolean fluid,
+                                boolean cullsSame, boolean tinted, BlockState biomeSource, int shaderId) {}
+
+    private record ModelEntry(ColourDepthTextureData down, ColourDepthTextureData up, ColourDepthTextureData north, ColourDepthTextureData south, ColourDepthTextureData west, ColourDepthTextureData east, int fluidBlockStateId, int tintingColour, int insetId, int connectedBlockId, RenderTraits traits) {
+        public ModelEntry(ColourDepthTextureData[] textures, int fluidBlockStateId, int tintingColour, int insetId, int connectedBlockId, RenderTraits traits) {
+            this(textures[0], textures[1], textures[2], textures[3], textures[4], textures[5], fluidBlockStateId, tintingColour, insetId, connectedBlockId, traits);
         }
     }
 
@@ -110,6 +115,13 @@ public class ModelFactory {
 
     // this has an issue with scaffolding i believe tho, so maybe make it a probability to render??? idk
     private final long[] metadataCache;
+    public static final long HAS_STAIR_INSET = 1L << 55;
+    private static final int NO_INSET = -1, INSET_LAYER = -2;
+    private final char[] stairInsetIds = new char[1 << 16];
+
+    public int getStairInset(int modelId) {
+        return this.stairInsetIds[modelId];
+    }
     private final int[] fluidStateLUT;
 
     //Provides a map from id -> model id as multiple ids might have the same internal model id
@@ -157,7 +169,23 @@ public class ModelFactory {
         this.customBlockStateIdMapping = mapping;
     }
 
+    private static final class ConnectedBatch {
+        final ColourDepthTextureData[][] faces = new ColourDepthTextureData[256][];
+        int remaining;
+        boolean shaded, darkened;
+    }
+
+    private record PendingTile(int blockId, BlockState state, ConnectedBatch batch, int mask) {}
+    private final java.util.ArrayDeque<PendingTile> pendingTiles = new java.util.ArrayDeque<>();
+    private final int[][] connectedVariants = new int[1 << 16][];
+
+    public int[] getConnectedVariants(int modelId) {
+        return this.connectedVariants[modelId];
+    }
+
     private static final class RawBakeResult {
+        private ConnectedBatch batch;
+        private int mask;
         private final int blockId;
         private final BlockState blockState;
         private final MemoryBuffer rawData;
@@ -223,12 +251,38 @@ public class ModelFactory {
             }
         }
 
+        if (this.mapper.getAppearance(blockId) == null
+                && ConnectedTextures.supports(BuiltInRegistries.BLOCK.getKey(blockState.getBlock()))) {
+            var batch = new ConnectedBatch();
+            for (int mask = 0; mask < 256; mask++) {
+                if (mask != ConnectedTextures.normalize(mask)) continue;
+                batch.remaining++;
+                this.pendingTiles.add(new PendingTile(blockId, blockState, batch, mask));
+            }
+            this.bakeNextTile();
+        } else {
+            this.capture(blockId, blockState, null, 0);
+        }
+        return true;
+    }
+
+    boolean hasPendingTiles() {
+        return !this.pendingTiles.isEmpty();
+    }
+
+    void bakeNextTile() {
+        var tile = this.pendingTiles.remove();
+        this.capture(tile.blockId, tile.state, tile.batch, tile.mask);
+    }
+
+    private void capture(int blockId, BlockState blockState, ConnectedBatch batch, int mask) {
         RawBakeResult result = new RawBakeResult(blockId, blockState);
+        result.batch = batch;
+        result.mask = mask;
         int allocation = this.downstream.download(MODEL_TEXTURE_SIZE*MODEL_TEXTURE_SIZE*2*4*6, ptr -> this.rawBakeResults.add(result.cpyBuf(ptr)));
-        int flags = this.bakery.renderToStream(blockState, this.mapper.getAppearance(blockId), this.downstream.getBufferId(), allocation);
+        int flags = this.bakery.renderToStream(blockState, this.mapper.getAppearance(blockId), this.downstream.getBufferId(), allocation, mask);
         result.hasDarkenedTextures = (flags&2)!=0;
         result.isShaded = (flags&1)!=0;
-        return true;
     }
 
     private boolean processModelResult() {
@@ -253,9 +307,17 @@ public class ModelFactory {
             }
         }
         result.rawData.free();
-        var bakeResult = this.processTextureBakeResult(result.blockId, result.blockState, textureData, result.isShaded, result.hasDarkenedTextures);
-        if (bakeResult!=null) {
-            this.uploadResults.add(bakeResult);
+        var batch = result.batch;
+        if (batch != null) {
+            batch.faces[result.mask] = textureData;
+            if (result.mask == 0) {
+                batch.shaded = result.isShaded;
+                batch.darkened = result.hasDarkenedTextures;
+            }
+            if (--batch.remaining != 0) return !this.rawBakeResults.isEmpty();
+            this.processTextureBakeResult(result.blockId, result.blockState, batch.faces[0], batch.shaded, batch.darkened, batch);
+        } else {
+            this.processTextureBakeResult(result.blockId, result.blockState, textureData, result.isShaded, result.hasDarkenedTextures, null);
         }
         return !this.rawBakeResults.isEmpty();
     }
@@ -347,7 +409,7 @@ public class ModelFactory {
         }
     }
 
-    private ModelBakeResultUpload processTextureBakeResult(int blockId, BlockState blockState, ColourDepthTextureData[] textureData, boolean isShaded, boolean darkenedTinting) {
+    private void processTextureBakeResult(int blockId, BlockState blockState, ColourDepthTextureData[] textureData, boolean isShaded, boolean darkenedTinting, ConnectedBatch batch) {
         if (this.idMappings[blockId] != -1) {
             //This should be impossible to reach as it means that multiple bakes for the same blockId happened and where inflight at the same time!
             throw new IllegalStateException("Block id already added: " + blockId + " for state: " + blockState);
@@ -360,6 +422,44 @@ public class ModelFactory {
         }
         this.blockStatesInFlightLock.unlock();
 
+        int insetId = NO_INSET;
+        if (StairLayers.matches(BuiltInRegistries.BLOCK.getKey(blockState.getBlock()))
+                && this.modelTexture2id.size() < (1 << 16) - 1) {
+            var appearance = this.mapper.getAppearance(blockId);
+            var layer = ItemBlockRenderTypes.getChunkRenderType(appearance == null ? blockState : appearance.material());
+            var inset = StairLayers.split(textureData, layer == RenderType.solid()
+                    ? TextureUtils.WRITE_CHECK_STENCIL : TextureUtils.WRITE_CHECK_ALPHA);
+            if (inset != null) {
+                insetId = bakeLayer(blockId, blockState, inset, isShaded, darkenedTinting, INSET_LAYER, -1);
+            }
+        }
+        // Publish only the outer id, after both layers and their metadata are ready.
+        // Keep a connected cube distinct from unrelated blocks with the same isolated texture.
+        int modelId = bakeLayer(blockId, blockState, textureData, isShaded, darkenedTinting, insetId,
+                batch == null ? -1 : blockId);
+        if (batch != null && this.modelTexture2id.size() <= (1 << 16) - 47) {
+            int[] variants = new int[256];
+            variants[0] = modelId;
+            for (int mask = 1; mask < variants.length; mask++) {
+                if (batch.faces[mask] == null) continue;
+                variants[mask] = bakeLayer(blockId, blockState, batch.faces[mask], isShaded, darkenedTinting, NO_INSET, blockId);
+            }
+            this.connectedVariants[modelId] = variants;
+        }
+        VarHandle.storeStoreFence();
+        this.idMappings[blockId] = modelId;
+        this.blockStatesInFlightLock.lock();
+        try {
+            if (!this.blockStatesInFlight.remove(blockId)) {
+                throw new IllegalStateException("Block state was not in flight: " + blockId);
+            }
+        } finally {
+            this.blockStatesInFlightLock.unlock();
+        }
+    }
+
+    private int bakeLayer(int blockId, BlockState blockState, ColourDepthTextureData[] textureData,
+                          boolean isShaded, boolean darkenedTinting, int insetId, int connectedBlockId) {
         //TODO: add thing for `blockState.hasEmissiveLighting()` and `blockState.getLuminance()`
 
         boolean isFluid = blockState.getBlock() instanceof LiquidBlock;
@@ -405,35 +505,6 @@ public class ModelFactory {
             }
         }
 
-        ModelEntry entry;
-        {//Deduplicate same entries
-            entry = new ModelEntry(textureData, clientFluidStateId, constantTint);
-            int possibleDuplicate = this.modelTexture2id.getInt(entry);
-            if (possibleDuplicate != -1) {//Duplicate found
-                this.idMappings[blockId] = possibleDuplicate;
-                modelId = possibleDuplicate;
-                //Remove from flight
-                this.blockStatesInFlightLock.lock();
-                if (!this.blockStatesInFlight.remove(blockId)) {
-                    this.blockStatesInFlightLock.unlock();
-                    throw new IllegalStateException();
-                }
-                this.blockStatesInFlightLock.unlock();
-                return null;
-            } else {//Not a duplicate so create a new entry
-                modelId = this.modelTexture2id.size();
-                //NOTE: we set the mapping at the very end so that race conditions with this and getMetadata dont occur
-                //this.idMappings[blockId] = modelId;
-                this.modelTexture2id.put(entry, modelId);
-            }
-        }
-
-        if (isFluid) {
-            this.fluidStateLUT[modelId] = modelId;
-        } else if (clientFluidStateId != -1) {
-            this.fluidStateLUT[modelId] = clientFluidStateId;
-        }
-
         RenderType blockRenderLayer = null;
         if (blockState.getBlock() instanceof LiquidBlock) {
             blockRenderLayer = ItemBlockRenderTypes.getRenderLayer(blockState.getFluidState());
@@ -445,6 +516,31 @@ public class ModelFactory {
             }
         }
 
+        boolean cullsSame = true;
+        for (var dir : Direction.values()) {
+            if (!blockState.skipRendering(blockState, dir)) {
+                cullsSame = false;
+                break;
+            }
+        }
+        var shaderMapping = this.customBlockStateIdMapping;
+        int shaderId = shaderMapping == null ? 0 : shaderMapping.getOrDefault(blockState, 0);
+        var traits = new RenderTraits(blockRenderLayer, isShaded, darkenedTinting, isFluid, cullsSame,
+                colourProvider != null, isBiomeColourDependent ? materialState : null, shaderId);
+        ModelEntry entry;
+        {//Deduplicate same entries
+            entry = new ModelEntry(textureData, clientFluidStateId, constantTint, insetId, connectedBlockId, traits);
+            int possibleDuplicate = this.modelTexture2id.getInt(entry);
+            if (possibleDuplicate != -1) return possibleDuplicate;
+            modelId = this.modelTexture2id.size();
+            this.modelTexture2id.put(entry, modelId);
+        }
+
+        if (isFluid) {
+            this.fluidStateLUT[modelId] = modelId;
+        } else if (clientFluidStateId != -1) {
+            this.fluidStateLUT[modelId] = clientFluidStateId;
+        }
 
         int checkMode = blockRenderLayer==RenderType.solid()?TextureUtils.WRITE_CHECK_STENCIL:TextureUtils.WRITE_CHECK_ALPHA;
 
@@ -476,33 +572,6 @@ public class ModelFactory {
         // is the same, (if yes then needs double sided quads)
         // another way to test it is if e.g. up and down havent got anything rendered but the sides do (e.g. all plants etc)
         boolean needsDoubleSidedQuads = (depths[0] < -0.1 && depths[1] < -0.1) || (depths[2] < -0.1 && depths[3] < -0.1) || (depths[4] < -0.1 && depths[5] < -0.1);
-
-
-        boolean cullsSame = false;
-
-        {
-            //TODO: Could also move this into the RenderDataFactory and do it on the actual blockstates instead of a guestimation
-            boolean allTrue = true;
-            boolean allFalse = true;
-            //Guestimation test for if the block culls itself
-            for (var dir : Direction.values()) {
-                if (blockState.skipRendering(blockState, dir)) {
-                    allFalse = false;
-                } else {
-                    allTrue = false;
-                }
-            }
-
-            if (allFalse == allTrue) {//If only some sides where self culled then abort
-                cullsSame = false;
-                //if (LOGGED_SELF_CULLING_WARNING.add(blockState))
-                //    Logger.info("Warning! blockstate: " + blockState + " only culled against its self some of the time");
-            }
-
-            if (allTrue) {
-                cullsSame = true;
-            }
-        }
 
 
         //Each face gets 1 byte, with the top 2 bytes being for whatever
@@ -608,6 +677,7 @@ public class ModelFactory {
                 }
             }
 
+            if (insetId == INSET_LAYER) faceModelData |= 1 << 26; // Voxel-relative depth in quad_util.glsl
             MemoryUtil.memPutInt(faceUploadPtr, faceModelData);
         }
 
@@ -616,6 +686,10 @@ public class ModelFactory {
         boolean canBeCorrectlyRendered = true;//This represents if a model can be correctly (perfectly) represented
         // i.e. no gaps
 
+        if (insetId >= 0) {
+            this.stairInsetIds[modelId] = (char) insetId;
+            metadata |= HAS_STAIR_INSET;
+        }
         this.metadataCache[modelId] = metadata;
 
         uploadPtr += 4*6;
@@ -667,12 +741,8 @@ public class ModelFactory {
 
         //have 32 bytes of free space after here
 
-        //install the custom mapping id if it exists
-        if (this.customBlockStateIdMapping != null && this.customBlockStateIdMapping.containsKey(blockState)) {
-            MemoryUtil.memPutInt(uploadPtr, this.customBlockStateIdMapping.getInt(blockState));
-        } else {
-            MemoryUtil.memPutInt(uploadPtr, 0);
-        } uploadPtr += 4;
+        MemoryUtil.memPutInt(uploadPtr, shaderId);
+        uploadPtr += 4;
 
 
         //Note: if the layer isSolid then need to fill all the points in the texture where alpha == 0 with the average colour
@@ -683,19 +753,8 @@ public class ModelFactory {
 
         MipGen.putTextures(darkenedTinting, textureData, uploadResult.texture);
 
-        //glGenerateTextureMipmap(this.textures.id);
-
-        //Set the mapping at the very end
-        this.idMappings[blockId] = modelId;
-
-        this.blockStatesInFlightLock.lock();
-        if (!this.blockStatesInFlight.remove(blockId)) {
-            this.blockStatesInFlightLock.unlock();
-            throw new IllegalStateException("processing a texture bake result but the block state was not in flight!!");
-        }
-        this.blockStatesInFlightLock.unlock();
-
-        return uploadResult;
+        this.uploadResults.add(uploadResult);
+        return modelId;
     }
 
     private static final class BiomeUploadResult implements ResultUploader {

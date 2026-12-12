@@ -62,6 +62,8 @@ public class AsyncNodeManager {
     public final int maxNodeCount;
     private final long geometryCapacity;
     private volatile boolean running = true;
+    private volatile Throwable uncaughtException;
+    private boolean stopped;
 
     private final NodeManager manager;
     private final BasicAsyncGeometryManager geometryManager;
@@ -93,16 +95,10 @@ public class AsyncNodeManager {
 
         this.maxNodeCount = maxNodeCount;
 
-        this.thread = new Thread(()->{
-            try {
-                while (this.running) {
-                    this.run();
-                }
-            } catch (Exception e) {
-                Logger.error("Critical error occurred in async processor, things will be broken", e);
-            }
-        });
-        this.thread.setName("Async Node Manager");
+        this.thread = new Thread(() -> {
+            while (this.running) this.run();
+        }, "Async Node Manager");
+        this.thread.setUncaughtExceptionHandler(this::onProcessingFailure);
 
         this.geometryManager = new BasicAsyncGeometryManager(((BasicSectionGeometryData)geometryData).getMaxSectionCount(), this.geometryCapacity);
 
@@ -491,6 +487,7 @@ public class AsyncNodeManager {
     private IntConsumer tlnAddCallback; private IntConsumer tlnRemoveCallback;
     //Render thread synchronization
     public void tick(GlBuffer nodeBuffer, NodeCleaner cleaner) {//TODO: dont pass nodeBuffer here??, do something else thats better
+        this.checkProcessor();
         var results = (SyncResults)RESULT_HANDLE.getAndSet(this, null);//Acquire the results
         if (results == null) {//There are no new results to process, return
             return;
@@ -623,14 +620,35 @@ public class AsyncNodeManager {
     private final LongOpenHashSet tlnAdd = new LongOpenHashSet();
     private final LongOpenHashSet tlnRem = new LongOpenHashSet();
 
+    private void onProcessingFailure(Thread thread, Throwable failure) {
+        this.uncaughtException = failure;
+        this.running = false;
+    }
+
+    private void checkProcessor() {
+        Throwable failure = this.uncaughtException;
+        if (failure != null) throw new RuntimeException("Async node manager failed", failure);
+    }
+
+    private void requireRunning() {
+        if (!this.running) {
+            this.checkProcessor();
+            throw new IllegalStateException("Not running");
+        }
+    }
+
     private void addWork() {
-        if (!this.running) throw new IllegalStateException("Not running");
+        this.requireRunning();
         if (this.workCounter.getAndIncrement() == 0) {
             LockSupport.unpark(this.thread);
         }
     }
 
     public void submitRequestBatch(MemoryBuffer batch) {//Only called from render thread
+        if (!this.running) {
+            batch.free();
+            this.requireRunning();
+        }
         this.requestBatchQueue.add(batch);
         this.addWork();
     }
@@ -654,12 +672,16 @@ public class AsyncNodeManager {
     }
 
     public void submitRemoveBatch(MemoryBuffer batch) {//Only called from render thread
+        if (!this.running) {
+            batch.free();
+            this.requireRunning();
+        }
         this.removeBatchQueue.add(batch);
         this.addWork();
     }
 
     public void addTopLevel(long section) {//Only called from render thread
-        if (!this.running) throw new IllegalStateException("Not running");
+        this.requireRunning();
         long stamp = this.tlnLock.writeLock();
         int state = 0;
         if (!this.tlnRem.remove(section)) {
@@ -676,7 +698,7 @@ public class AsyncNodeManager {
     }
 
     public void removeTopLevel(long section) {//Only called from render thread
-        if (!this.running) throw new IllegalStateException("Not running");
+        this.requireRunning();
         long stamp = this.tlnLock.writeLock();
         int state = 0;
         if (!this.tlnAdd.remove(section)) {
@@ -699,9 +721,9 @@ public class AsyncNodeManager {
     }
 
     public void stop() {
-        if (!this.running) {
-            throw new IllegalStateException();
-        }
+        // A failed worker is already stopped but its pending native buffers still need cleanup.
+        if (this.stopped) return;
+        this.stopped = true;
         this.running = false;
         LockSupport.unpark(this.thread);
         try {
@@ -766,6 +788,7 @@ public class AsyncNodeManager {
     }
 
     public boolean hasWork() {
+        this.checkProcessor();
         return this.workCounter.get()!=0 || RESULT_HANDLE.get(this) != null;
     }
 

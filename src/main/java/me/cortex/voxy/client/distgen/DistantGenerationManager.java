@@ -33,8 +33,7 @@ public class DistantGenerationManager {
     private static final int MAX_INGEST_BACKLOG = 2000;
     private static final int BITMAP_SAVE_INTERVAL_TICKS = 20*60;//60 seconds
 
-    //ConcurrentHashMap only because the client command thread reads it for /voxy distantgen status;
-    // all mutation happens on the server thread
+    // Generator state and status queries run on the integrated server thread.
     private static final Map<ServerLevel, DistantWorldGenerator> GENERATORS = new ConcurrentHashMap<>();
     private static volatile boolean paused = false;
     private static int tickCounter = 0;
@@ -43,7 +42,7 @@ public class DistantGenerationManager {
     // feeds voxy through its bridge - running both would generate everything twice
     private static Boolean groundworkPresent;
 
-    private static boolean isGroundworkPresent() {
+    public static boolean isGroundworkPresent() {
         if (groundworkPresent == null) {
             groundworkPresent = net.neoforged.fml.ModList.get().isLoaded("groundwork");
         }
@@ -56,15 +55,11 @@ public class DistantGenerationManager {
             return;
         }
         var cfg = VoxyConfig.CONFIG;
-        boolean active = cfg.enabled && cfg.ingestEnabled && cfg.distantGenEnabled && !paused
-                && VoxyCommon.getInstance() instanceof VoxyClientInstance;
-        if (!active) {
-            if (!GENERATORS.isEmpty()) {
-                shutdownAll();
-            }
+        if (!cfg.enabled || !cfg.ingestEnabled || !cfg.distantGenEnabled || paused
+                || !(VoxyCommon.getInstance() instanceof VoxyClientInstance instance)) {
+            if (!GENERATORS.isEmpty()) shutdownAll();
             return;
         }
-        var instance = (VoxyClientInstance) VoxyCommon.getInstance();
         var server = event.getServer();
 
         //Backpressure: never enqueue faster than the rest of the pipeline can drain
@@ -99,6 +94,8 @@ public class DistantGenerationManager {
 
     @SubscribeEvent
     public static void onServerStopping(ServerStoppingEvent event) {
+        paused = false;
+        tickCounter = 0;
         shutdownAll();
     }
 
@@ -131,9 +128,9 @@ public class DistantGenerationManager {
     public static boolean resetLevel(ServerLevel level) {
         var generator = GENERATORS.remove(level);
         if (generator == null) {
-            return false;
+            if (!(VoxyCommon.getInstance() instanceof VoxyClientInstance instance)) return false;
+            generator = new DistantWorldGenerator(level, instance.getStorageBasePath().resolve("distantgen"));
         }
-        generator.reset();
-        return true;
+        return generator.reset();
     }
 }

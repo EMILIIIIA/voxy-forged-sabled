@@ -163,7 +163,8 @@ void setupQuad(out QuadData quad, const in Quad rawQuad, uvec2 sPos, bool genera
     // quadStart is later multiplied by lodScale (=2^lodLevel), so pre-divide the indentation by lodScale;
     // otherwise the inset scales with the voxel and the water surface droops by up to 2^lodLevel*2/16 blocks
     // at coarse LOD. At lodLevel 0 (lodScale 1) this is identical to the original.
-    float depthOffset = extractFaceIndentation(faceData) / lodScale;
+    // Stair tread and riser insets stay halfway across their voxel at every LOD.
+    float depthOffset = extractFaceIndentation(faceData) / (((faceData & (1u << 26)) != 0u) ? 1.0 : lodScale);
 
     // ---- fluid surfaces at coarse LOD -------------------------------------------------------------
     // A mipped voxel that holds fluid is drawn as fluid right up to its own top, and the mip cannot say

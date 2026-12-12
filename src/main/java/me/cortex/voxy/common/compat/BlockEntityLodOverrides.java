@@ -58,10 +58,19 @@ public final class BlockEntityLodOverrides {
     }
 
     public static Int2ObjectMap<Int2ObjectMap<LodBlockAppearance>> collect(LevelChunk chunk) {
+        return collect(chunk, Integer.MIN_VALUE);
+    }
+
+    public static Int2ObjectMap<LodBlockAppearance> collectSection(LevelChunk chunk, int sectionY) {
+        return collect(chunk, sectionY).get(sectionY);
+    }
+
+    private static Int2ObjectMap<Int2ObjectMap<LodBlockAppearance>> collect(LevelChunk chunk, int sectionY) {
         Int2ObjectMap<Int2ObjectMap<LodBlockAppearance>> bySection = null;
         for (var entry : chunk.getBlockEntities().entrySet()) {
             BlockEntity entity = entry.getValue();
             if (entity.isRemoved()) continue;
+            if (sectionY != Integer.MIN_VALUE && SectionPos.blockToSectionCoord(entry.getKey().getY()) != sectionY) continue;
             boolean copycat = isCopycat(entity);
             if (!copycat && !LittleTilesLodCompat.isTileEntity(entity)) continue;
 

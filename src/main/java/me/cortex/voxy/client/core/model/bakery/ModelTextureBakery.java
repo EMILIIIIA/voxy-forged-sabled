@@ -2,6 +2,7 @@ package me.cortex.voxy.client.core.model.bakery;
 
 import me.cortex.voxy.common.compat.LodBlockAppearance;
 import net.minecraft.client.Minecraft;
+import me.cortex.voxy.client.core.model.ConnectedTextures;
 import net.minecraft.client.renderer.ItemBlockRenderTypes;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.core.BlockPos;
@@ -78,7 +79,9 @@ public class ModelTextureBakery {
         };
     }
 
-    private void bakeBlockModel(BlockState state, RenderType layer, LodBlockAppearance appearance) {
+    private boolean warnedConnected;
+
+    private void bakeBlockModel(BlockState state, RenderType layer, LodBlockAppearance appearance, int mask) {
         if (state.getRenderShape() == RenderShape.INVISIBLE) {
             return;//Dont bake if invisible
         }
@@ -89,6 +92,27 @@ public class ModelTextureBakery {
 
         int meta = getMetaFromLayer(layer);
 
+        if (mask != 0) {
+            // Ask the installed model for its UVs. Its CT behaviour controls the sprite, face
+            // orientation and tile indices. No Create classes or texture files are bundled.
+            try {
+                var random = new SingleThreadedRandomSource(42L);
+                for (Direction side : Direction.values()) {
+                    var view = new BakeView(state, -1, side.get3DDataValue() >> 1, mask);
+                    var ct = model.getModelData(view, BlockPos.ZERO, state, ModelData.EMPTY);
+                    var faces = model.getQuads(state, side, random, ct, null);
+                    if (faces.isEmpty()) throw new IllegalArgumentException("Missing cube face " + side);
+                    for (var quad : faces) this.vc.quad(quad, meta | (quad.isTinted() ? 4 : 0));
+                }
+                return;
+            } catch (RuntimeException | LinkageError error) {
+                this.vc.reset();
+                if (!this.warnedConnected) {
+                    this.warnedConnected = true;
+                    me.cortex.voxy.common.Logger.warn("Falling back to unconnected block model " + state, error);
+                }
+            }
+        }
         boolean pipe = isCreatePipe(state);
         ModelData data = ModelData.EMPTY;
         if (pipe) {
@@ -98,7 +122,7 @@ public class ModelTextureBakery {
             data = CreateLodModelData.copycat(model, appearance);
             if (data == ModelData.EMPTY) {
                 // Fall back to the saved material for unfamiliar wrappers.
-                bakeBlockModel(appearance.material(), layer, null);
+                bakeBlockModel(appearance.material(), layer, null, 0);
                 return;
             }
         }
@@ -110,6 +134,7 @@ public class ModelTextureBakery {
                 this.vc.quad(quad, meta|(quad.isTinted()?4:0));
             }
         }
+        BearingPlate.append(state, this.vc, meta);
     }
 
 
@@ -127,7 +152,8 @@ public class ModelTextureBakery {
         this.vc.setDefaultMeta(0);//Reset default meta
     }
 
-    private record BakeView(BlockState state, int fluidFace) implements BlockAndTintGetter {
+    private record BakeView(BlockState state, int fluidFace, int axis, int mask) implements BlockAndTintGetter {
+        BakeView(BlockState state, int fluidFace) { this(state, fluidFace, -1, 0); }
         @Override
         public float getShade(Direction direction, boolean shaded) { return 0; }
 
@@ -146,6 +172,10 @@ public class ModelTextureBakery {
 
         @Override
         public BlockState getBlockState(BlockPos pos) {
+            if (axis >= 0) {
+                return ConnectedTextures.occupied(axis, mask, pos.getX(), pos.getY(), pos.getZ())
+                        ? state : Blocks.AIR.defaultBlockState();
+            }
             boolean air = fluidFace < 0 ? !BlockPos.ZERO.equals(pos) : shouldReturnAirForFluid(pos, fluidFace);
             return air ? Blocks.AIR.defaultBlockState() : state;
         }
@@ -173,7 +203,7 @@ public class ModelTextureBakery {
     }
 
 
-    public int renderToStream(BlockState state, LodBlockAppearance appearance, int streamBuffer, int streamOffset) {
+    public int renderToStream(BlockState state, LodBlockAppearance appearance, int streamBuffer, int streamOffset, int mask) {
         this.capture.clear();
         boolean isBlock = true;
         RenderType layer;
@@ -230,15 +260,15 @@ public class ModelTextureBakery {
         if (isBlock) {
             this.vc.reset();
             if (appearance == null) {
-                this.bakeBlockModel(state, layer, null);
+                this.bakeBlockModel(state, layer, null, mask);
             } else {
                 try {
-                    this.bakeBlockModel(state, layer, appearance);
+                    this.bakeBlockModel(state, layer, appearance, 0);
                 } catch (RuntimeException | LinkageError e) {
                     CreateLodModelData.reportFailure(e);
                     this.vc.reset();
                 }
-                if (this.vc.isEmpty()) this.bakeBlockModel(appearance.material(), layer, null);
+                if (this.vc.isEmpty()) this.bakeBlockModel(appearance.material(), layer, null, 0);
             }
             isAnyShaded |= this.vc.anyShaded;
             isAnyDarkend |= this.vc.anyDarkendTex;

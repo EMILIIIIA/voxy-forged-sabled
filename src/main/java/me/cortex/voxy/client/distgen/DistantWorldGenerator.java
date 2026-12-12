@@ -18,6 +18,7 @@ import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.concurrent.CompletableFuture;
 
@@ -59,7 +60,16 @@ public class DistantWorldGenerator {
     private final WorldIdentifier worldId;
     private final GeneratedChunkBitmap doneMap;
     //Chunks currently generating, keyed by ChunkPos.asLong. Each holds a TICKET at TICKET_LEVEL
-    private final Long2ObjectOpenHashMap<CompletableFuture<ChunkResult<ChunkAccess>>> inFlight = new Long2ObjectOpenHashMap<>();
+    private static final class PendingChunk {
+        final CompletableFuture<ChunkResult<ChunkAccess>> generation;
+        CompletableFuture<Void> ingest;
+
+        PendingChunk(CompletableFuture<ChunkResult<ChunkAccess>> generation) {
+            this.generation = generation;
+        }
+    }
+
+    private final Long2ObjectOpenHashMap<PendingChunk> inFlight = new Long2ObjectOpenHashMap<>();
     //Chunks that failed generation this session, so they arent immediately retried in a requeue loop
     private final LongOpenHashSet failed = new LongOpenHashSet();
     private final LongArrayFIFOQueue pending = new LongArrayFIFOQueue();
@@ -67,6 +77,9 @@ public class DistantWorldGenerator {
     private int centerX;
     private int centerZ;
     private int currentRadius = -1;//-1 means "needs (re)centering"
+    private int lastRadius = -1;
+    private int nextDx;
+    private int scanBudget;
     private int sessionGenerated;
     private int sessionFailed;
 
@@ -84,34 +97,34 @@ public class DistantWorldGenerator {
         var it = this.inFlight.long2ObjectEntrySet().fastIterator();
         while (it.hasNext()) {
             var entry = it.next();
-            var future = entry.getValue();
-            if (!future.isDone()) {
-                continue;
-            }
+            var task = entry.getValue();
+            if (!task.generation.isDone()) continue;
             long pos = entry.getLongKey();
-            it.remove();
             int cx = ChunkPos.getX(pos);
             int cz = ChunkPos.getZ(pos);
-
-            ChunkAccess chunk = null;
             try {
-                var result = future.getNow(null);
-                if (result != null) {
-                    chunk = result.orElse(null);
+                if (task.ingest == null) {
+                    var result = task.generation.getNow(null);
+                    var chunk = result == null ? null : result.orElse(null);
+                    if (chunk != null) task.ingest = this.ingest(chunk);
                 }
-            } catch (Exception e) {
-                Logger.error("Distant generation future failed for chunk [" + cx + ", " + cz + "]", e);
-            }
-
-            if (chunk != null) {
-                this.ingest(chunk);
-                this.doneMap.mark(cx, cz);
-                this.sessionGenerated++;
-            } else {
+                // Keep the ticket until workers have finished reading the chunk.
+                // Only the server thread may update the bitmap or remove tickets.
+                if (task.ingest != null && !task.ingest.isDone()) continue;
+                if (task.ingest != null) {
+                    task.ingest.join();
+                    this.doneMap.mark(cx, cz);
+                    this.sessionGenerated++;
+                } else {
+                    this.failed.add(pos);
+                    this.sessionFailed++;
+                }
+            } catch (RuntimeException failure) {
                 this.failed.add(pos);
                 this.sessionFailed++;
+                Logger.error("Generation or ingest failed for chunk [" + cx + ", " + cz + "]", failure);
             }
-            //Release the keepalive ticket; the chunk system will unload and persist the chunk
+            it.remove();
             var cp = new ChunkPos(cx, cz);
             this.chunkSource().distanceManager.removeTicket(TICKET, cp, TICKET_LEVEL, cp);
         }
@@ -124,14 +137,17 @@ public class DistantWorldGenerator {
     public boolean topUp(ServerPlayer player, int maxInFlight, int maxRadius) {
         int pcx = SectionPos.blockToSectionCoord(player.getBlockX());
         int pcz = SectionPos.blockToSectionCoord(player.getBlockZ());
-        if (this.currentRadius < 0
+        if (this.currentRadius < 0 || maxRadius < this.lastRadius
                 || Math.max(Math.abs(pcx - this.centerX), Math.abs(pcz - this.centerZ)) >= RECENTER_DISTANCE) {
             this.centerX = pcx;
             this.centerZ = pcz;
             this.currentRadius = 0;
+            this.nextDx = 0;
             this.pending.clear();
         }
 
+        this.lastRadius = maxRadius;
+        this.scanBudget = 256; // Bound work even if every chunk in the scan is already known.
         while (this.inFlight.size() < maxInFlight) {
             long pos = this.nextCandidate(maxRadius);
             if (pos == NO_CANDIDATE) {
@@ -153,7 +169,12 @@ public class DistantWorldGenerator {
             if (this.currentRadius > maxRadius) {
                 return NO_CANDIDATE;
             }
-            this.fillRing(this.currentRadius++);
+            if (this.scanBudget-- <= 0) return NO_CANDIDATE;
+            this.fillRingColumn(this.currentRadius, this.nextDx++);
+            if (this.nextDx > this.currentRadius) {
+                this.currentRadius++;
+                this.nextDx = -this.currentRadius;
+            }
         }
     }
 
@@ -167,21 +188,19 @@ public class DistantWorldGenerator {
      * Enqueue all chunk offsets whose euclidean distance d from the center satisfies r <= d < r+1.
      * The union over increasing r covers every chunk exactly once, giving circular "layers".
      */
-    private void fillRing(int r) {
-        for (int dx = -r; dx <= r; dx++) {
-            long min2 = (long) r * r - (long) dx * dx;
-            long max2 = (long) (r + 1) * (r + 1) - (long) dx * dx;
-            int zlo = (int) Math.ceil(Math.sqrt(min2));
-            while ((long) zlo * zlo < min2) zlo++;
-            while (zlo > 0 && (long) (zlo - 1) * (zlo - 1) >= min2) zlo--;
-            int zhi = (int) Math.ceil(Math.sqrt(max2)) - 1;
-            while ((long) (zhi + 1) * (zhi + 1) < max2) zhi++;
-            while (zhi >= 0 && (long) zhi * zhi >= max2) zhi--;
-            for (int dz = zlo; dz <= zhi; dz++) {
-                this.enqueueIfMissing(this.centerX + dx, this.centerZ + dz);
-                if (dz != 0) {
-                    this.enqueueIfMissing(this.centerX + dx, this.centerZ - dz);
-                }
+    private void fillRingColumn(int r, int dx) {
+        long min2 = (long) r * r - (long) dx * dx;
+        long max2 = (long) (r + 1) * (r + 1) - (long) dx * dx;
+        int zlo = (int) Math.ceil(Math.sqrt(min2));
+        while ((long) zlo * zlo < min2) zlo++;
+        while (zlo > 0 && (long) (zlo - 1) * (zlo - 1) >= min2) zlo--;
+        int zhi = (int) Math.ceil(Math.sqrt(max2)) - 1;
+        while ((long) (zhi + 1) * (zhi + 1) < max2) zhi++;
+        while (zhi >= 0 && (long) zhi * zhi >= max2) zhi--;
+        for (int dz = zlo; dz <= zhi; dz++) {
+            this.enqueueIfMissing(this.centerX + dx, this.centerZ + dz);
+            if (dz != 0) {
+                this.enqueueIfMissing(this.centerX + dx, this.centerZ - dz);
             }
         }
     }
@@ -203,8 +222,13 @@ public class DistantWorldGenerator {
         chunkSource.distanceManager.addTicket(TICKET, cp, TICKET_LEVEL, cp);
         //Private method opened via AT; on the server thread this schedules async generation
         // on the chunk-system worker pool and returns immediately (no managedBlock)
-        var future = chunkSource.getChunkFutureMainThread(cx, cz, TARGET_STATUS, true);
-        this.inFlight.put(pos, future);
+        try {
+            var future = chunkSource.getChunkFutureMainThread(cx, cz, TARGET_STATUS, true);
+            this.inFlight.put(pos, new PendingChunk(future));
+        } catch (RuntimeException | Error failure) {
+            chunkSource.distanceManager.removeTicket(TICKET, cp, TICKET_LEVEL, cp);
+            throw failure;
+        }
     }
 
     private net.minecraft.server.level.ServerChunkCache chunkSource() {
@@ -212,7 +236,10 @@ public class DistantWorldGenerator {
     }
 
     /** Feed every section of a generated (or disk-loaded) chunk into Voxy's ingest service. */
-    private void ingest(ChunkAccess chunk) {
+    private CompletableFuture<Void> ingest(ChunkAccess chunk) {
+        var engine = this.worldId.getOrCreateEngine();
+        if (engine == null) throw new IllegalStateException("Missing world engine");
+        var writes = new ArrayList<CompletableFuture<Void>>();
         var lightEngine = this.level.getLightEngine();
         var blockLight = lightEngine.getLayerListener(LightLayer.BLOCK);
         var skyLight = lightEngine.getLayerListener(LightLayer.SKY);
@@ -220,6 +247,8 @@ public class DistantWorldGenerator {
         int cz = chunk.getPos().z;
         int minSectionY = this.level.getMinSection();
         var sections = chunk.getSections();
+        var appearances = chunk instanceof net.minecraft.world.level.chunk.LevelChunk full
+                ? me.cortex.voxy.common.compat.BlockEntityLodOverrides.collect(full) : null;
         for (int i = 0; i < sections.length; i++) {
             var section = sections[i];
             if (section == null) {
@@ -229,9 +258,11 @@ public class DistantWorldGenerator {
             var spos = SectionPos.of(cx, sy, cz);
             var bl = blockLight.getDataLayerData(spos);
             var sl = skyLight.getDataLayerData(spos);
-            VoxelIngestService.rawIngest(this.worldId, section, cx, sy, cz,
-                    bl == null ? null : bl.copy(), sl == null ? null : sl.copy());
+            writes.add(VoxelIngestService.ingestDistant(engine, section, cx, sy, cz,
+                    bl == null ? null : bl.copy(), sl == null ? null : sl.copy(),
+                    appearances == null ? null : appearances.get(sy)));
         }
+        return CompletableFuture.allOf(writes.toArray(CompletableFuture[]::new));
     }
 
     /** Release all in-flight tickets and persist the bitmap. Called on disable/world shutdown. */
@@ -239,8 +270,8 @@ public class DistantWorldGenerator {
         var it = this.inFlight.long2ObjectEntrySet().fastIterator();
         while (it.hasNext()) {
             var entry = it.next();
+            var cp = new ChunkPos(entry.getLongKey());
             it.remove();
-            var cp = new ChunkPos(ChunkPos.getX(entry.getLongKey()), ChunkPos.getZ(entry.getLongKey()));
             this.chunkSource().distanceManager.removeTicket(TICKET, cp, TICKET_LEVEL, cp);
         }
         this.pending.clear();
@@ -253,12 +284,13 @@ public class DistantWorldGenerator {
     }
 
     /** Forget all progress (session + persistent) so everything regenerates. */
-    public void reset() {
+    public boolean reset() {
         this.shutdown();
         this.failed.clear();
-        this.doneMap.reset();
+        if (!this.doneMap.reset()) return false;
         this.sessionGenerated = 0;
         this.sessionFailed = 0;
+        return true;
     }
 
     public String describeStatus(int maxRadius) {

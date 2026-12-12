@@ -27,13 +27,12 @@ public class Service {
         this.executor = new PerThreadContextExecutor(ctxSupplier, e->sm.handleException(this, e));
     }
 
-    public void execute() {
+    public synchronized void execute() {
         if (this.isStopping) {
             Logger.error("Tried executing on a dead service");
             return;
         }
-        this.tasks.release();
-        this.sm.execute(this);
+        this.sm.execute(this.tasks);
     }
 
     boolean runJob() {
@@ -44,10 +43,12 @@ public class Service {
             //Failed to get the job, probably due to a race condition
             return false;
         }
-        if (!this.executor.run()) {//Run the job
-            throw new IllegalStateException("Executor failed to run");
+        try {
+            return this.executor.run();
+        } finally {
+            // Every acquired permit is accounted for, including startup and shutdown races.
+            this.sm.remJobs(1);
         }
-        return true;
     }
 
     public boolean isLive() {
@@ -70,10 +71,11 @@ public class Service {
     }
 
     public int shutdown() {
-        if (this.isStopping) {
-            throw new IllegalStateException("Service not live");
+        // Exclude new submissions, then release the monitor before waiting for workers.
+        synchronized (this) {
+            if (this.isStopping) throw new IllegalStateException("Service not live");
+            this.isStopping = true;
         }
-        this.isStopping = true;//First mark the service as stopping
         this.sm.removeService(this);//Remove the service this is so that new jobs are never executed
         this.executor.shutdown();//Await shutdown of all running jobs
         int remaining = this.tasks.drainPermits();//Drain the remaining tasks to 0

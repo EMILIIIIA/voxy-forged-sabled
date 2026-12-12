@@ -11,7 +11,9 @@ import java.util.Map;
 /** Assigns each transformed source block to at most one nearby world cell. */
 final class SableVoxelizer {
     // A short chain can make room for an unmatched block without rearranging a whole structure.
-    private static final int REASSIGN_RADIUS = 2;
+    // Search by chain length, not by distance from the original collision. Each cell
+    // still moves at most one grid step per axis from its own nearest position.
+    private static final int MAX_SEARCH = 8192;
     private static final double GRID_EPSILON = 1e-7;
 
     private final Map<BlockPos, Sample> occupied = new HashMap<>();
@@ -67,7 +69,11 @@ final class SableVoxelizer {
 
     SableGhostRegistry.ShipBake build(int biome) {
         for (int i = 0; i < this.conflicts.size(); i++) {
-            this.resolve(this.conflicts.get(i), i + 1);
+            if (!this.resolve(this.conflicts.get(i), i + 1)) {
+                // An invalid/degenerate transform must not replace a complete cached bake.
+                me.cortex.voxy.common.Logger.warn("[Voxy] Sable: no complete voxel assignment, discarding capture");
+                return new SableGhostRegistry.ShipBake(Map.of(), 0);
+            }
         }
 
         var builder = new SableGhostRegistry.ShipBakeBuilder();
@@ -78,7 +84,7 @@ final class SableVoxelizer {
         return builder.build();
     }
 
-    private void resolve(Sample root, int searchId) {
+    private boolean resolve(Sample root, int searchId) {
         this.search.clear();
         root.searchId = searchId;
         root.predecessor = null;
@@ -102,7 +108,7 @@ final class SableVoxelizer {
                                 bestDistance = distance;
                                 free = this.probe.immutable();
                             }
-                        } else if (occupiedBy.searchId != searchId && withinReach(root.nearest, occupiedBy.nearest)) {
+                        } else if (occupiedBy.searchId != searchId && this.search.size() < MAX_SEARCH) {
                             occupiedBy.searchId = searchId;
                             occupiedBy.predecessor = sample;
                             this.search.add(occupiedBy);
@@ -118,14 +124,9 @@ final class SableVoxelizer {
                     next.assigned = free;
                     free = previous;
                 }
-                return;
+                return true;
             }
         }
-    }
-
-    private static boolean withinReach(BlockPos origin, BlockPos next) {
-        return Math.abs(origin.getX() - next.getX()) <= REASSIGN_RADIUS
-                && Math.abs(origin.getY() - next.getY()) <= REASSIGN_RADIUS
-                && Math.abs(origin.getZ() - next.getZ()) <= REASSIGN_RADIUS;
+        return false;
     }
 }

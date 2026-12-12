@@ -120,9 +120,6 @@ public class ServiceManager {
                 //We failed to run the service, try again
                 continue;
             }
-            if (this.totalJobs.decrementAndGet() < 0) {
-                throw new IllegalStateException("Job count <0");
-            }
             break;
         }
         return 0;
@@ -164,8 +161,10 @@ public class ServiceManager {
         this.services = newServices;
     }
 
-    void execute(Service service) {
+    void execute(java.util.concurrent.Semaphore tasks) {
+        // Count the job before a worker (or shutdown drain) can take its permit.
         this.totalJobs.incrementAndGet();
+        tasks.release();
         this.jobRelease.accept(1);
     }
 

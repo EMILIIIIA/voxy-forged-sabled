@@ -41,6 +41,13 @@ public class VoxyClientInstance extends VoxyInstance {
     }
 
     @Override
+    public void shutdown() {
+        // Reload and disconnect can shut down the engine before LevelEvent.Unload.
+        me.cortex.voxy.client.compat.sable.SableBridge.onLevelUnload();
+        super.shutdown();
+    }
+
+    @Override
     public void updateDedicatedThreads() {
         int target = VoxyConfig.CONFIG.serviceThreads;
         if (!VoxyConfig.CONFIG.dontUseSodiumBuilderThreads) {

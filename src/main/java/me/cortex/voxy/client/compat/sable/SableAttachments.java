@@ -6,12 +6,6 @@ import dev.ryanhcode.sable.companion.math.Pose3dc;
 import dev.ryanhcode.sable.sublevel.ClientSubLevel;
 import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.common.compat.BlockEntityLodOverrides;
-import me.cortex.voxy.common.compat.LodBlockAppearance;
-import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
-import net.minecraft.world.level.block.Rotation;
-import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.level.block.state.properties.BlockStateProperties;
-import net.minecraft.world.level.block.state.properties.DirectionProperty;
 import me.cortex.voxy.common.compat.sable.SableGhostRegistry;
 import me.cortex.voxy.common.world.other.Mapper;
 import net.minecraft.core.BlockPos;
@@ -282,68 +276,14 @@ final class SableAttachments {
         var voxels = new SableVoxelizer();
         if (!world.isFinite() || Math.abs(world.determinant()) < 1.0e-8) return voxels.build(biome);
         var center = new Vector3d();
-        var rotatedIds = new Int2IntOpenHashMap();
+        var rotation = new SableBlockRotation(mapper, world);
         for (var cell : cells) {
-            int blockId = mapper == null ? cell.id()
-                    : rotatedIds.computeIfAbsent(cell.id(), id -> safeRotatedBlockId(mapper, world, id));
+            int blockId = rotation.apply(cell.id());
             var pos = cell.pos();
             world.transformPosition(center.set(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5));
             voxels.add(center, blockId);
         }
         return voxels.build(biome);
-    }
-
-    private static int safeRotatedBlockId(Mapper mapper, Matrix4x3d world, int id) {
-        try {
-            return rotatedBlockId(mapper, world, id);
-        } catch (RuntimeException | LinkageError e) {
-            report(e);
-            return id;
-        }
-    }
-
-    private static int rotatedBlockId(Mapper mapper, Matrix4x3d world, int id) {
-        var appearance = mapper.getAppearance(id);
-        // Part names on multi-material copycats are authored in the original block state.
-        if (appearance != null && !appearance.parts().isEmpty()) return id;
-        BlockState shape = mapper.getBlockStateFromBlockId(id);
-        BlockState rotated = rotateState(shape, world);
-        if (appearance == null) return rotated == shape ? id : mapper.getIdForBlockState(rotated);
-        BlockState material = rotateState(appearance.material(), world);
-        return rotated == shape && material == appearance.material() ? id
-                : mapper.getIdForAppearance(new LodBlockAppearance(rotated, material, Map.of()));
-    }
-
-    private static BlockState rotateState(BlockState state, Matrix4x3d world) {
-        Direction up = nearestDirection(world, Direction.UP);
-        Direction north = nearestDirection(world, Direction.NORTH);
-        if (up == Direction.UP && north.getAxis().isHorizontal()) {
-            Rotation yaw = switch (north) {
-                case EAST -> Rotation.CLOCKWISE_90;
-                case SOUTH -> Rotation.CLOCKWISE_180;
-                case WEST -> Rotation.COUNTERCLOCKWISE_90;
-                default -> Rotation.NONE;
-            };
-            return yaw == Rotation.NONE ? state : state.rotate(yaw);
-        }
-        BlockState rotated = state;
-        for (var property : state.getProperties()) {
-            if (property instanceof DirectionProperty facing) {
-                Direction next = nearestDirection(world, state.getValue(facing));
-                if (facing.getPossibleValues().contains(next)) rotated = rotated.setValue(facing, next);
-            }
-        }
-        if (state.hasProperty(BlockStateProperties.AXIS)) {
-            Direction dir = Direction.fromAxisAndDirection(state.getValue(BlockStateProperties.AXIS), Direction.AxisDirection.POSITIVE);
-            rotated = rotated.setValue(BlockStateProperties.AXIS, nearestDirection(world, dir).getAxis());
-        }
-        return rotated;
-    }
-
-    private static Direction nearestDirection(Matrix4x3d world, Direction input) {
-        var normal = input.getNormal();
-        var transformed = world.transformDirection(new Vector3d(normal.getX(), normal.getY(), normal.getZ()));
-        return Direction.getNearest(transformed.x, transformed.y, transformed.z);
     }
 
     static boolean isBearing(BlockEntity entity, String simpleName) {

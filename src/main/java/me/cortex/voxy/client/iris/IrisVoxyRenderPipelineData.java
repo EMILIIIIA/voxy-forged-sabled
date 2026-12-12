@@ -418,7 +418,7 @@ public class IrisVoxyRenderPipelineData {
     }
 
     private record TextureWSampler(String name, IntSupplier texture, IntSupplier sampler) { }
-    public record ImageSet(String layout, IntConsumer bindingFunction) {
+    public record ImageSet(String layout, IntConsumer bindingFunction, int count) {
 
     }
     private static ImageSet createImageSet(IrisRenderingPipeline ipipe, IrisShaderPatch patch) {
@@ -530,10 +530,10 @@ public class IrisVoxyRenderPipelineData {
                 }//TODO: might need to bind sampler 0
             }
         };
-        return new ImageSet(builder.toString(), bindingFunction);
+        return new ImageSet(builder.toString(), bindingFunction, samplers.length);
     }
 
-    public record SSBOSet(String layout, IntConsumer bindingFunction){}
+    public record SSBOSet(String layout, IntConsumer bindingFunction, int count){}
     private record SSBOBinding(int irisIndex, int bindingOffset) {}
     private static SSBOSet createSSBOLayouts(Int2ObjectMap<String> ssbos, ShaderStorageBufferHolder ssboStore) {
         if (ssboStore == null) return null;//If there is no store, there cannot be any ssbos
@@ -557,6 +557,6 @@ public class IrisVoxyRenderPipelineData {
                 glBindBufferBase(GL_SHADER_STORAGE_BUFFER, base+binding.bindingOffset, ssboStore.getBufferIndex(binding.irisIndex));
             }
         };
-        return new SSBOSet(builder.toString(), bindingFunction);
+        return new SSBOSet(builder.toString(), bindingFunction, bindings.length);
     }
 }

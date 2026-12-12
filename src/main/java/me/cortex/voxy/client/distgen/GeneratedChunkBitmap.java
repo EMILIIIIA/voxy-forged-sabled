@@ -116,14 +116,16 @@ public class GeneratedChunkBitmap {
         }
     }
 
-    public void reset() {
-        this.regions.clear();
-        this.count = 0;
-        this.dirty = false;
+    public boolean reset() {
         try {
             Files.deleteIfExists(this.file);
         } catch (IOException e) {
             Logger.error("Failed to delete distant generation bitmap", e);
+            return false;
         }
+        this.regions.clear();
+        this.count = 0;
+        this.dirty = false;
+        return true;
     }
 }

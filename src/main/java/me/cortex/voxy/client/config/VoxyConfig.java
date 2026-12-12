@@ -8,7 +8,6 @@ import me.cortex.voxy.common.util.cpu.CpuLayout;
 import me.cortex.voxy.commonImpl.VoxyCommon;
 import net.neoforged.fml.loading.FMLPaths;
 
-import java.io.FileReader;
 import java.io.IOException;
 import java.lang.reflect.Modifier;
 import java.nio.file.Files;
@@ -74,6 +73,9 @@ public class VoxyConfig {
     // the section origin, so it cuts at the boundary and snaps every 32 blocks). Uploaded to the shader as uCurveFix.
     public boolean curveFix = true;
 
+    // Opt in to an extended GL snapshot for recovery after a failed LOD pass under Iris.
+    public boolean irisFullStateCapture = false;
+
     // Runtime toggle for the coarse-LOD water-surface fix. Toggled in-game via "/voxy waterfix". A mipped
     // voxel that contains fluid is drawn up to its own top, so at every LOD level above 0 the sea surface
     // used to snap to that level's voxel grid - one block above the real surface for the sea-level-63
@@ -127,11 +129,14 @@ public class VoxyConfig {
     // 0 = no upper bound (bake everything Sable still tracks). Otherwise the bake stops here and
     // lets the previously baked ghost stand in.
     public int sableBakeMaxChunks = 0;
-    // How often structures are re-baked (and their pose re-checked), in ticks.
+    // When false, use Sable's pre-removal callback instead of scanning live plots.
+    public boolean sablePeriodicRefresh = true;
+    // Interval between change checks in periodic mode (20 ticks is about one second).
     public int sableBakeIntervalTicks = 20;
     // Maximum number of structures re-baked per scan, so a large fleet cannot stall the client.
     public int sableMaxBakesPerScan = 2;
-    // Safety valve: skip (and warn about) structures bigger than this many blocks.
+    public static final int MAX_SABLE_BLOCKS = 4_000_000;
+    // Also raises the shared snapshot budget above its default of two million cells if necessary.
     public int sableMaxBlocksPerShip = 200000;
     // Integrated-server only: raise Sable's sub_level_tracking_range to at least this many blocks while a
     // world is open, so Sable streams structures out far enough for the LOD bridge to bake them. The
@@ -154,7 +159,7 @@ public class VoxyConfig {
         if (VoxyCommon.isAvailable()) {
             var path = getConfigPath();
             if (Files.exists(path)) {
-                try (FileReader reader = new FileReader(path.toFile())) {
+                try (var reader = Files.newBufferedReader(path)) {
                     var conf = GSON.fromJson(reader, VoxyConfig.class);
                     if (conf != null) {
                         conf.sanitize();
@@ -193,9 +198,26 @@ public class VoxyConfig {
         }
     }
 
+    // Keep the file valid JSON and regenerate the explanation on every config save.
+    private String toConfigJson() {
+        var json = new com.google.gson.JsonObject();
+        GSON.toJsonTree(this).getAsJsonObject().entrySet().forEach(entry -> {
+            if (entry.getKey().equals("iris_full_state_capture")) {
+                json.addProperty("_comment_iris_full_state_capture",
+                        "默认 false。仅当使用 Iris 光影时，Voxy 的 LOD 渲染报错后出现黑屏、地形缺失或裁剪异常，才建议改为 true 并重启游戏。开启后每次光影 LOD 绘制前保存 OpenGL 状态，异常退出时恢复，会增加渲染线程开销。关闭时跳过完整采集，仍保留基础清理。");
+            } else if (entry.getKey().equals("sable_periodic_refresh")) {
+                json.addProperty("_comment_sable_periodic_refresh",
+                        "true（默认）按 sable_bake_interval_ticks 检查变化（20 tick 约 1 秒）。"
+                        + "false 仅在 Sable 停止跟踪结构前采集 LOD，近处不自动刷新。可用 /voxy sable rebake 手动采集。");
+            }
+            json.add(entry.getKey(), entry.getValue());
+        });
+        return GSON.toJson(json);
+    }
+
     public void save() {
         try {
-            Files.writeString(getConfigPath(), GSON.toJson(this));
+            Files.writeString(getConfigPath(), toConfigJson());
         } catch (IOException e) {
             Logger.error("Failed to write config file", e);
         }
@@ -220,11 +242,14 @@ public class VoxyConfig {
         this.fogStartPercent = Math.clamp(this.fogStartPercent, 0, 95);
         this.caveFogDistance = Math.clamp(this.caveFogDistance, 8, 256);
         this.cloudDistance = Math.clamp(this.cloudDistance, 0, MAX_CLOUD_DISTANCE);
+        this.distantGenRadius = Math.clamp(this.distantGenRadius, 16, 1024);
+        this.distantGenMaxInFlight = Math.clamp(this.distantGenMaxInFlight, 1, 128);
+        this.distantGenMaxMspt = Math.clamp(this.distantGenMaxMspt, 10, 50);
         this.sableBakeMinChunks = Math.clamp(this.sableBakeMinChunks, 0, 512);
         this.sableBakeMaxChunks = Math.clamp(this.sableBakeMaxChunks, 0, 4096);
         this.sableBakeIntervalTicks = Math.clamp(this.sableBakeIntervalTicks, 1, 600);
         this.sableMaxBakesPerScan = Math.clamp(this.sableMaxBakesPerScan, 1, 64);
-        this.sableMaxBlocksPerShip = Math.clamp(this.sableMaxBlocksPerShip, 1024, 4_000_000);
+        this.sableMaxBlocksPerShip = Math.clamp(this.sableMaxBlocksPerShip, 1024, MAX_SABLE_BLOCKS);
         this.sableServerRangeBlocks = Math.clamp(this.sableServerRangeBlocks, 0, 16384);
         this.sableGhostPruneBlocks = Math.clamp(this.sableGhostPruneBlocks, 0, 4096);
         this.sableGhostPruneTicks = Math.clamp(this.sableGhostPruneTicks, 0, 20 * 600);

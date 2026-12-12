@@ -85,62 +85,38 @@ public class ChunkBoundRenderer {
                 .ssbo(1, this.chunkPosBuffer);
     }
 
-    public void addSection(long pos) {
-        // First check if it's pending removal in any delay queue
+    private void cancelDelayedRemoval(long pos) {
         if (this.pendingRemoval.remove(pos)) {
-            for (LongArrayList queue : this.delayedRemovalQueue) {
-                if (queue.rem(pos)) {
-                    break;
-                }
+            for (var slot : this.delayedRemovalQueue) {
+                if (slot.rem(pos)) break;
             }
-            return; // Was pending removal, now cancelled
-        }
-        if (!this.remQueue.remove(pos)) {
-            this.addQueue.add(pos);
         }
     }
 
+    public void addSection(long pos) {
+        cancelDelayedRemoval(pos);
+        this.remQueue.remove(pos);
+        if (!this.chunk2idx.containsKey(pos)) this.addQueue.add(pos);
+    }
+
     public void removeSection(long pos) {
-        if (this.addQueue.remove(pos)) {
-            return; // Was a pending add that never became live; just cancel it
-        }
-        // Only sections actually being masked need removing. Sodium drives this from several places
-        // (build-state change and section disposal), so ignore anything not currently tracked to
-        // avoid spurious "not in map" churn, and dedupe via pendingRemoval.
-        if (!this.chunk2idx.containsKey(pos)) {
-            return;
-        }
+        this.addQueue.remove(pos);
+        // Sodium can deliver a build-state change after onSectionRemoved. Disposal takes
+        // precedence until a new add, so a position can never be in both removal queues.
+        if (!this.chunk2idx.containsKey(pos) || this.remQueue.contains(pos)) return;
         if (this.pendingRemoval.add(pos)) {
-            // Add to delayed removal queue instead of immediate removal
-            // This gives LOD system time to prepare before chunk bounds disappear
             this.delayedRemovalQueue[this.delayQueueIndex].add(pos);
         }
     }
 
-    // Removes a section from the occlusion bound on the next frame, skipping the delayed-removal
-    // window. Use this when Sodium has actually disposed the section (chunk unloaded / left render
-    // distance): the LOD is already prepared, so the ~200ms delay would only leave a see-through
-    // gap. The delayed path is still used for transient build-state changes (rebuilds).
     public void removeSectionImmediate(long pos) {
-        if (this.addQueue.remove(pos)) {
-            return; // Was a pending add that never became live; just cancel it
-        }
-        if (!this.chunk2idx.containsKey(pos)) {
-            return;
-        }
-        // Cancel any in-flight delayed removal so we don't process it twice.
-        if (this.pendingRemoval.remove(pos)) {
-            for (LongArrayList queue : this.delayedRemovalQueue) {
-                if (queue.rem(pos)) {
-                    break;
-                }
-            }
-        }
-        this.remQueue.add(pos);
+        this.addQueue.remove(pos);
+        cancelDelayedRemoval(pos);
+        if (this.chunk2idx.containsKey(pos)) this.remQueue.add(pos);
     }
 
     //Bind and render, changing as little gl state as possible so that the caller may configure how it wants to render
-    public void render(Viewport<?> viewport) {
+    private void advanceRemovals() {
         // Process delayed removals - rotate to next slot and move oldest entries to remQueue
         int oldestSlot = (this.delayQueueIndex + 1) % REMOVAL_DELAY_FRAMES;
         LongArrayList oldestQueue = this.delayedRemovalQueue[oldestSlot];
@@ -153,6 +129,10 @@ public class ChunkBoundRenderer {
             oldestQueue.clear();
         }
         this.delayQueueIndex = oldestSlot;
+    }
+
+    public void render(Viewport<?> viewport) {
+        this.advanceRemovals();
 
         if (!this.remQueue.isEmpty()) {
             boolean wasEmpty = this.chunk2idx.isEmpty();
@@ -320,6 +300,7 @@ public class ChunkBoundRenderer {
     }
 
     public void reset() {
+        VANILLA_CULL_DISTANCE = -1.0f;
         this.chunk2idx.clear();
         this.remQueue.clear();
         this.addQueue.clear();

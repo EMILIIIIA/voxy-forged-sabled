@@ -132,45 +132,67 @@ public class RenderGenerationService {
         this.taskQueueCount.decrementAndGet();
 
         //long time = BuiltSection.getTime();
-        boolean shouldFreeSection = true;
-
-        WorldSection section;
-        if (task.section == null) {
-            section = this.acquireSection(task.position);
-        } else {
-            section = task.section;
-        }
-
-
-        {//Remove the task from the map, this is done before we check for null sections as well the task map needs to be correct
-            long stamp = this.taskMapLock.writeLock();
-            var rtask = this.taskMap.remove(task.position);
-            if (rtask != task) {
-                this.taskMapLock.unlockWrite(stamp);
-                throw new IllegalStateException();
-            }
+        long stamp = this.taskMapLock.writeLock();
+        try {
+            if (this.taskMap.remove(task.position) != task) throw new IllegalStateException();
+        } finally {
             this.taskMapLock.unlockWrite(stamp);
         }
-
+        WorldSection section = task.section == null ? this.acquireSection(task.position) : task.section;
         if (section == null) {
             if (this.resultConsumer != null) {
                 this.resultConsumer.accept(BuiltSection.empty(task.position));
             }
             return;
         }
-        section.assertNotFree();
+        boolean requeued = false;
+        boolean retained = false;
+        boolean reserved = false;
         BuiltSection mesh = null;
 
 
         try {
-            mesh = factory.generateMesh(section);
-        } catch (IdNotYetComputedException e) {
-            {
-                long stamp = this.taskMapLock.writeLock();
-                BuildTask other = this.taskMap.putIfAbsent(task.position, task);
-                this.taskMapLock.unlockWrite(stamp);
+            section.assertNotFree();
+            try {
+                mesh = factory.generateMesh(section);
+            } catch (IdNotYetComputedException e) {
+                {
+                    BuildTask other;
+                    stamp = this.taskMapLock.writeLock();
+                    try {
+                        other = this.taskMap.putIfAbsent(task.position, task);
+                        reserved = other == null;
+                    } finally {
+                        this.taskMapLock.unlockWrite(stamp);
+                    }
 
-                if (other != null) {//Weve been replaced
+                    if (other != null) {//Weve been replaced
+                        //Request the block
+                        if (e.isIdBlockId) {
+                            //TODO: maybe move this to _after_ task as been readded to queue??
+                            if (!this.modelBakery.factory.hasModelForBlockId(e.id)) {
+                                if (seenMissedIds.add(e.id)) {
+                                    this.modelBakery.requestBlockBake(e.id);
+                                }
+                            }
+                        }
+                        //Exchange info
+                        if (task.hasDoneModelRequestInner) {
+                            other.hasDoneModelRequestInner = true;
+                        }
+                        if (task.hasDoneModelRequestOuter) {
+                            other.hasDoneModelRequestOuter = true;
+                        }
+                        if (task.section != null) {
+                            this.holdingSectionCount.decrementAndGet();
+                        }
+                        task.section = null;
+                        task = null;
+                    }
+                }
+                if (task != null) {
+                    //This is our task
+
                     //Request the block
                     if (e.isIdBlockId) {
                         //TODO: maybe move this to _after_ task as been readded to queue??
@@ -180,95 +202,77 @@ public class RenderGenerationService {
                             }
                         }
                     }
-                    //Exchange info
-                    if (task.hasDoneModelRequestInner) {
-                        other.hasDoneModelRequestInner = true;
-                    }
-                    if (task.hasDoneModelRequestOuter) {
-                        other.hasDoneModelRequestOuter = true;
-                    }
-                    if (task.section != null) {
-                        this.holdingSectionCount.decrementAndGet();
-                    }
-                    task.section = null;
-                    shouldFreeSection = true;
-                    task = null;
-                }
-            }
-            if (task != null) {
-                //This is our task
 
-                //Request the block
-                if (e.isIdBlockId) {
-                    //TODO: maybe move this to _after_ task as been readded to queue??
-                    if (!this.modelBakery.factory.hasModelForBlockId(e.id)) {
-                        if (seenMissedIds.add(e.id)) {
-                            this.modelBakery.requestBlockBake(e.id);
+                    if (task.hasDoneModelRequestOuter || task.hasDoneModelRequestInner) {
+                        MESH_FAILED_COUNTER.incrementAndGet();
+                    }
+
+                    if (task.hasDoneModelRequestInner && task.hasDoneModelRequestOuter) {
+                        task.attempts++;
+                        try {
+                            Thread.sleep(1);
+                        } catch (InterruptedException ex) {
+                            throw new RuntimeException(ex);
+                        }
+                    } else {
+                        if (task.hasDoneModelRequestInner) {
+                            task.attempts++;//This is because it can be baking and just model thing isnt keeping up
+                        }
+
+                        if (!task.hasDoneModelRequestInner) {
+                            //The reason for the extra id parameter is that we explicitly add/check against the exception id due to e.g. requesting accross a chunk boarder wont be captured in the request
+                            if (e.auxData == null)//the null check this is because for it to be, the inner must already be computed
+                                this.computeAndRequestRequiredModels(seenMissedIds, section);
+                            task.hasDoneModelRequestInner = true;
+                        }
+                        //If this happens... aahaha painnnn
+                        if (task.hasDoneModelRequestOuter) {
+                            task.attempts++;
+                        }
+
+                        if ((!task.hasDoneModelRequestOuter) && e.auxData != null) {
+                            this.computeAndRequestRequiredModels(seenMissedIds, e.auxBitMsk, e.auxData);
+                            task.hasDoneModelRequestOuter = true;
+                        }
+
+                        task.addin = WorldEngine.getLevel(task.position)>2?1:0;//Single time addin which gives the models time to bake before the task executes
+                    }
+
+                    //Keep the lock on the section, and attach it to the task, this prevents needing to re-aquire it later
+                    if (task.section == null) {
+                        if (this.holdingSectionCount.get() < MAX_HOLDING_SECTION_COUNT) {
+                            this.holdingSectionCount.incrementAndGet();
+                            task.section = section;
                         }
                     }
-                }
 
-                if (task.hasDoneModelRequestOuter || task.hasDoneModelRequestInner) {
-                    MESH_FAILED_COUNTER.incrementAndGet();
-                }
+                    task.updatePriority();
+                    boolean holding = task.section != null;
+                    this.taskQueue.add(task);
+                    retained = holding;
+                    requeued = true;
+                    this.taskQueueCount.incrementAndGet();
 
-                if (task.hasDoneModelRequestInner && task.hasDoneModelRequestOuter) {
-                    task.attempts++;
-                    try {
-                        Thread.sleep(1);
-                    } catch (InterruptedException ex) {
-                        throw new RuntimeException(ex);
+                    if (this.service.isLive()) {//Only execute if were not dead
+                        this.service.execute();//Since we put in queue, release permit
                     }
-                } else {
-                    if (task.hasDoneModelRequestInner) {
-                        task.attempts++;//This is because it can be baking and just model thing isnt keeping up
-                    }
-
-                    if (!task.hasDoneModelRequestInner) {
-                        //The reason for the extra id parameter is that we explicitly add/check against the exception id due to e.g. requesting accross a chunk boarder wont be captured in the request
-                        if (e.auxData == null)//the null check this is because for it to be, the inner must already be computed
-                            this.computeAndRequestRequiredModels(seenMissedIds, section);
-                        task.hasDoneModelRequestInner = true;
-                    }
-                    //If this happens... aahaha painnnn
-                    if (task.hasDoneModelRequestOuter) {
-                        task.attempts++;
-                    }
-
-                    if ((!task.hasDoneModelRequestOuter) && e.auxData != null) {
-                        this.computeAndRequestRequiredModels(seenMissedIds, e.auxBitMsk, e.auxData);
-                        task.hasDoneModelRequestOuter = true;
-                    }
-
-                    task.addin = WorldEngine.getLevel(task.position)>2?1:0;//Single time addin which gives the models time to bake before the task executes
-                }
-
-                //Keep the lock on the section, and attach it to the task, this prevents needing to re-aquire it later
-                if (task.section == null) {
-                    if (this.holdingSectionCount.get() < MAX_HOLDING_SECTION_COUNT) {
-                        this.holdingSectionCount.incrementAndGet();
-                        task.section = section;
-                        shouldFreeSection = false;
-                    }
-                } else {
-                    shouldFreeSection = false;
-                }
-
-                task.updatePriority();
-                this.taskQueue.add(task);
-                this.taskQueueCount.incrementAndGet();
-
-                if (this.service.isLive()) {//Only execute if were not dead
-                    this.service.execute();//Since we put in queue, release permit
                 }
             }
-        }
-
-        if (shouldFreeSection) {
-            if (task != null && task.section != null) {
-                this.holdingSectionCount.decrementAndGet();
+        } finally {
+            if (reserved && !requeued) {
+                stamp = this.taskMapLock.writeLock();
+                try {
+                    this.taskMap.remove(task.position, task);
+                } finally {
+                    this.taskMapLock.unlockWrite(stamp);
+                }
             }
-            section.release();
+            if (!retained) {
+                if (!requeued && task != null && task.section != null) {
+                    this.holdingSectionCount.decrementAndGet();
+                }
+                section.release();
+            }
         }
 
         if (mesh != null) {//If the mesh is null it means it didnt finish, so dont submit

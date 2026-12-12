@@ -2,7 +2,13 @@ package me.cortex.voxy.client.compat.sable;
 
 import me.cortex.voxy.client.config.VoxyConfig;
 import me.cortex.voxy.common.Logger;
-import me.cortex.voxy.common.compat.sable.SableGhostRegistry;
+import me.cortex.voxy.commonImpl.WorldIdentifier;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.neoforged.api.distmarker.Dist;
+import net.neoforged.bus.api.SubscribeEvent;
+import net.neoforged.fml.common.EventBusSubscriber;
+import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
+import net.neoforged.neoforge.event.level.LevelEvent;
 import net.minecraft.client.Minecraft;
 import net.neoforged.fml.ModList;
 
@@ -17,11 +23,13 @@ import java.util.List;
  * ever executed when Sable is installed. That keeps Voxy completely Sable-free when the mod is
  * absent, without a runtime "no such class" risk.</p>
  */
+@EventBusSubscriber(modid = "voxy", value = Dist.CLIENT)
 public final class SableBridge {
     private static Boolean present;
     private static boolean failureLogged;
     private static boolean disabledAfterFailure;
-    private static boolean levelLoaded;
+    private static ClientLevel activeLevel;
+    private static ClientLevel checkedInactiveLevel;
 
     private SableBridge() {}
 
@@ -42,23 +50,36 @@ public final class SableBridge {
     }
 
     public static void tick(final Minecraft minecraft) {
-        if (!isPresent() || disabledAfterFailure || !VoxyConfig.CONFIG.sableCompat) {
+        ClientLevel level = minecraft.level;
+        boolean enabled = isPresent() && !disabledAfterFailure && VoxyConfig.CONFIG.sableCompat;
+        if (activeLevel != null && (level != activeLevel || !enabled)) detach(level == activeLevel);
+        if (level == null) {
+            checkedInactiveLevel = null;
             return;
         }
-        if (minecraft.level == null) {
-            if (levelLoaded) {
-                levelLoaded = false;
-                onLevelUnload();
+        if (!enabled) {
+            // A crash can leave tagged voxels even when the next launch has Sable switched off.
+            if (checkedInactiveLevel != level) {
+                try {
+                    var engine = WorldIdentifier.ofEngineNullable(level);
+                    if (engine == null) return;
+                    checkedInactiveLevel = level;
+                    SableGhostStore.open(engine, WorldIdentifier.of(level).getWorldId());
+                } catch (Exception e) {
+                    Logger.error("[Voxy] Failed to recover inactive Sable ghosts", e);
+                }
             }
             return;
         }
-        levelLoaded = true;
+        checkedInactiveLevel = null;
+        activeLevel = level;
         try {
             SableBaker.tick(minecraft);
         } catch (final LinkageError e) {
             // NoClassDefFoundError / NoSuchMethodError / IncompatibleClassChangeError: Sable was
             // removed or its API moved under us, so the bridge can never work - stand down.
             disabledAfterFailure = true;
+            detach(true);
             Logger.warn("[Voxy] Sable integration disabled - Sable's API does not match (" + e + ")");
         } catch (final Throwable t) {
             // A one-off failure (odd structure, chunk being replaced, ...) must not kill the bridge;
@@ -70,21 +91,44 @@ public final class SableBridge {
         }
     }
 
+    @SubscribeEvent
+    public static void onEntityJoin(EntityJoinLevelEvent event) {
+        if (activeLevel == null || event.getLevel() != activeLevel || !Minecraft.getInstance().isSameThread()
+                || !VoxyConfig.CONFIG.sableCompat || VoxyConfig.CONFIG.sablePeriodicRefresh) return;
+        try {
+            SableBaker.onAttachmentJoin(event.getEntity());
+        } catch (RuntimeException | LinkageError failure) {
+            if (!failureLogged) {
+                failureLogged = true;
+                Logger.error("[Voxy] Failed to retire a restored Sable attachment", failure);
+            }
+        }
+    }
+
     public static void sampleAttachmentFrame(float partialTick) {
         if (!isPresent() || disabledAfterFailure || !VoxyConfig.CONFIG.sableCompat) return;
         SableBaker.sampleAttachmentFrame(partialTick);
     }
 
-    /** Called when the client leaves a world so the per-world ghost table is released. */
+    // Restore terrain before the disconnect hook shuts down Voxy. Also covers dimension changes.
+    @SubscribeEvent
+    public static void onUnload(LevelEvent.Unload event) {
+        if (event.getLevel() == activeLevel) onLevelUnload();
+        if (event.getLevel() == checkedInactiveLevel) checkedInactiveLevel = null;
+    }
+
     public static void onLevelUnload() {
-        if (!isPresent()) {
-            return;
-        }
+        detach(false);
+    }
+
+    private static void detach(boolean refreshRenderer) {
+        if (activeLevel == null) return;
+        activeLevel = null;
         try {
-            SableBaker.onLevelUnload();
-        } catch (final Throwable ignored) {
+            SableBaker.onLevelUnload(refreshRenderer);
+        } catch (final Throwable t) {
+            Logger.error("[Voxy] Failed to detach Sable ghosts", t);
         }
-        SableGhostRegistry.discardAll();
     }
 
     public static List<String> status() {
@@ -115,7 +159,7 @@ public final class SableBridge {
             return SableBaker.clearGhosts();
         } catch (final Throwable t) {
             Logger.error("[Voxy] Failed to clear Sable ghosts", t);
-            return 0;
+            return -1;
         }
     }
 

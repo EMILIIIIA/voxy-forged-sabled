@@ -262,6 +262,12 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
         }
     }
 
+    IrisRenderState createRenderState() {
+        int textures = 6 + (this.data.getImageSet() == null ? 0 : this.data.getImageSet().count());
+        int storage = 10 + (this.data.getSsboSet() == null ? 0 : this.data.getSsboSet().count());
+        return new IrisRenderState(Math.max(12, textures), storage);
+    }
+
     private void doBindings() {
         this.bindUniforms();
         if (this.data.getSsboSet() != null) {

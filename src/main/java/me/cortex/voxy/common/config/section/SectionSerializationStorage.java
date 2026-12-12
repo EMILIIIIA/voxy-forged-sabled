@@ -27,10 +27,9 @@ public class SectionSerializationStorage extends SectionStorage {
         var data = this.backend.getSectionData(into.key, MEMORY_CACHE.get().createUntrackedUnfreeableReference());
         if (data != null) {
             if (!SaveLoadSystem3.deserialize(into, data)) {
-                this.backend.deleteSectionData(into.key);
                 //TODO: regenerate the section from children
                 Arrays.fill(into._unsafeGetRawDataArray(), Mapper.AIR);
-                Logger.error("Section " + into.lvl + ", " + into.x + ", " + into.y + ", " + into.z + " was unable to load, removing");
+                Logger.error("Section " + into.lvl + ", " + into.x + ", " + into.y + ", " + into.z + " could not be decoded, keeping stored data");
                 return -1;
             } else {
                 return 0;
@@ -47,8 +46,11 @@ public class SectionSerializationStorage extends SectionStorage {
     @Override
     public void saveSection(WorldSection section) {
         var saveData = SaveLoadSystem3.serialize(section);
-        this.backend.setSectionData(section.key, saveData);
-        saveData.free();
+        try {
+            this.backend.setSectionData(section.key, saveData);
+        } finally {
+            saveData.free();
+        }
     }
 
     @Override

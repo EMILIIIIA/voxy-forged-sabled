@@ -91,8 +91,6 @@ public class RenderDataFactory {
                 }
             }
 
-            RenderDataFactory.this.quadCount++;
-
             x -= length-1;
             z -= width-1;
 
@@ -145,8 +143,9 @@ public class RenderDataFactory {
 
 
             int bufferIdx = type+(type==2?face:0);//Translucent, double side, directional
-            long bufferOffset = (RenderDataFactory.this.quadCounters[bufferIdx]++)*8L + bufferIdx*8L*(1<<16);
-            MemoryUtil.memPutLong(RenderDataFactory.this.quadBufferPtr + bufferOffset, quad);
+            int[] variants = modelMan.getConnectedVariants((int) (quad >>> 26) & 0xffff);
+            if (variants == null) RenderDataFactory.this.putQuad(bufferIdx, quad);
+            else RenderDataFactory.this.emitConnected(bufferIdx, quad, variants);
 
 
             //Update AABB bounds
@@ -219,6 +218,125 @@ public class RenderDataFactory {
         return quadData;
     }
 
+    // CT is resolved after occlusion and light-based merging. Split only rectangles where
+    // the actual connected tile changes. Ordinary models stay on the original meshing path.
+    private WorldSection ctSection;
+    private final long[][] ctEdges = new long[27][];
+    private final int[] ctTiles = new int[16 * 16];
+
+    private long connectedVoxel(int x, int y, int z) {
+        int dx = x >> 5, dy = y >> 5, dz = z >> 5;
+        x &= 31;
+        y &= 31;
+        z &= 31;
+        int crossings = Math.abs(dx) + Math.abs(dy) + Math.abs(dz);
+        if (crossings == 0) return this.ctSection._unsafeGetRawDataArray()[x | (z << 5) | (y << 10)];
+        if (crossings == 1) {
+            if (dx != 0) return this.neighboringFaces[(dx > 0 ? 1024 : 0) + z + (y << 5)];
+            if (dy != 0) return this.neighboringFaces[(dy > 0 ? 3072 : 2048) + x + (z << 5)];
+            return this.neighboringFaces[(dz > 0 ? 5120 : 4096) + x + (y << 5)];
+        }
+        // A corner in the face plane can also cross two section borders. Copy the 32
+        // samples along that edge once and release the neighbouring section immediately.
+        int slot = 13 + dx + dy * 3 + dz * 9;
+        var edge = this.ctEdges[slot];
+        if (edge == null) {
+            edge = new long[32];
+            var here = this.ctSection;
+            var sec = this.world.acquire(here.lvl, here.x + dx, here.y + dy, here.z + dz);
+            try {
+                long[] voxels = sec._unsafeGetRawDataArray();
+                for (int i = 0; i < 32; i++) {
+                    edge[i] = voxels[(dx == 0 ? i : x) | ((dz == 0 ? i : z) << 5) | ((dy == 0 ? i : y) << 10)];
+                }
+            } finally {
+                sec.release();
+            }
+            this.ctEdges[slot] = edge;
+        }
+        return edge[dx == 0 ? x : dy == 0 ? y : z];
+    }
+
+    private boolean connects(int id, int axis, int x, int y, int z, int u, int v) {
+        long block = this.connectedVoxel(x + (axis == 2 ? 0 : u),
+                y + (axis == 0 ? 0 : axis == 1 ? v : u), z + (axis == 1 ? 0 : v));
+        return Mapper.getBlockId(block) == id;
+    }
+
+    private int connectionMask(int axis, int x, int y, int z) {
+        int id = Mapper.getBlockId(this.connectedVoxel(x, y, z));
+        int mask = 0;
+        if (connects(id, axis, x,y,z, -1,0)) mask |= 1;
+        if (connects(id, axis, x,y,z, 0,-1)) mask |= 2;
+        if (connects(id, axis, x,y,z, 1,0)) mask |= 4;
+        if (connects(id, axis, x,y,z, 0,1)) mask |= 8;
+        if ((mask & 3) == 3 && connects(id, axis, x,y,z, -1,-1)) mask |= 16;
+        if ((mask & 6) == 6 && connects(id, axis, x,y,z, 1,-1)) mask |= 32;
+        if ((mask & 12) == 12 && connects(id, axis, x,y,z, 1,1)) mask |= 64;
+        if ((mask & 9) == 9 && connects(id, axis, x,y,z, -1,1)) mask |= 128;
+        return mask;
+    }
+
+    private void emitConnected(int bucket, long quad, int[] variants) {
+        int face = (int) (quad & 7), axis = face >> 1;
+        int w = (int) ((quad >> 3) & 15) + 1, h = (int) ((quad >> 7) & 15) + 1;
+        int uStep = 1 << (axis == 2 ? 16 : 21), vStep = 1 << (axis == 1 ? 16 : 11);
+        long base = quad & ~((0xffffL << 26) | (255L << 3));
+        for (int v = 0; v < h; v++) {
+            for (int u = 0; u < w; u++) {
+                int pos = (int) base + u * uStep + v * vStep;
+                int mask = connectionMask(axis, (pos >> 21) & 31, (pos >> 16) & 31, (pos >> 11) & 31);
+                this.ctTiles[v * w + u] = variants[mask];
+            }
+        }
+        for (int v = 0; v < h; v++) {
+            for (int u = 0; u < w; u++) {
+                int i = v * w + u, id = this.ctTiles[i];
+                if (id == -1) continue;
+                int du = 1, dv = 1;
+                while (u + du < w && this.ctTiles[i + du] == id) du++;
+                rows: while (v + dv < h) {
+                    int row = i + dv * w;
+                    for (int k = 0; k < du; k++) if (this.ctTiles[row + k] != id) break rows;
+                    Arrays.fill(this.ctTiles, row, row + du, -1);
+                    dv++;
+                }
+                if (ModelQueries.faceExists(this.modelMan.getModelMetadataFromClientId(id), face)) {
+                    long q = base + u * uStep + v * vStep;
+                    this.putQuad(bucket, q | ((long) id << 26) | ((du - 1) << 3) | ((dv - 1) << 7));
+                }
+                u += du - 1;
+            }
+        }
+    }
+
+    private void putQuad(int bucket, long quad) {
+        int index = this.quadCounters[bucket];
+        if (index >= (1 << 16)) throw new IllegalStateException("Quad bucket overflow: " + bucket);
+        MemoryUtil.memPutLong(this.quadBufferPtr + (((long) bucket << 16) + index) * 8, quad);
+        this.quadCounters[bucket] = index + 1;
+        this.quadCount++;
+    }
+
+    // Recessed faces lie inside the voxel. Neighbour occlusion and greedy merging apply only
+    // to the outer shell. Pack each inner face as a 1x1 quad with the voxel's light and biome.
+    private void emitStairInset(int index, long block, int insetId) {
+        int x = index & 31, z = (index >> 5) & 31, y = index >> 10;
+        long metadata = this.modelMan.getModelMetadataFromClientId(insetId);
+        long quad = (packPartialQuadData(insetId, block, metadata) & ~7L) | (x << 21) | (y << 16) | (z << 11);
+        for (int face = 0; face < 6; face++) {
+            if (ModelQueries.faceExists(metadata, face)) {
+                putQuad(ModelQueries.isTranslucent(metadata) ? 0 : 2 + face, quad | face);
+            }
+        }
+        this.minX = Math.min(this.minX, x);
+        this.minY = Math.min(this.minY, y);
+        this.minZ = Math.min(this.minZ, z);
+        this.maxX = Math.max(this.maxX, x + 1);
+        this.maxY = Math.max(this.maxY, y + 1);
+        this.maxZ = Math.max(this.maxZ, z + 1);
+    }
+
     private int prepareSectionData(final long[] rawSectionData) {
         final var sectionData = this.sectionData;
         final var rawModelIds = this.modelMan._unsafeRawAccess();
@@ -242,6 +360,9 @@ public class RenderDataFactory {
 
                 sectionData[i * 2] = packPartialQuadData(modelId, block, modelMetadata);
                 sectionData[i * 2 + 1] = modelMetadata;
+                if ((modelMetadata & ModelFactory.HAS_STAIR_INSET) != 0) {
+                    emitStairInset(i, block, this.modelMan.getStairInset(modelId));
+                }
 
                 long msk = 1L << (i & 63);
                 opaque |= ModelQueries.isFullyOpaque(modelMetadata) ? msk : 0;
@@ -1655,6 +1776,7 @@ public class RenderDataFactory {
             this.acquireNeighborData(section, neighborMsk);
         }
 
+        this.ctSection = section;
         try {
             this.generateYZFaces();
             this.generateXFaces();
@@ -1662,6 +1784,9 @@ public class RenderDataFactory {
             e.auxBitMsk = neighborMsk;
             e.auxData = this.neighboringFaces;
             throw e;
+        } finally {
+            this.ctSection = null;
+            Arrays.fill(this.ctEdges, null);
         }
 
         //We only care if we have quads

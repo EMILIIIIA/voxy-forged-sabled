@@ -144,6 +144,10 @@ public class VoxyCommands {
 
     private static int sableClear(CommandContext<CommandSourceStack> ctx) {
         var sections = me.cortex.voxy.client.compat.sable.SableBridge.clearGhosts();
+        if (sections < 0) {
+            ctx.getSource().sendFailure(Component.literal("Could not fully clear Sable LOD ghosts. Check the log."));
+            return 0;
+        }
         ctx.getSource().sendSuccess(()->Component.literal("Cleared Sable LOD ghosts (" + sections + " sections restored to terrain)"), false);
         return 0;
     }
@@ -162,27 +166,34 @@ public class VoxyCommands {
 
     private static int distantGenStatus(CommandContext<CommandSourceStack> ctx) {
         var src = ctx.getSource();
-        if (!VoxyConfig.CONFIG.distantGenEnabled) {
-            src.sendSuccess(()->Component.literal("Distant generation is disabled in the Voxy config"), false);
+        var mc = Minecraft.getInstance();
+        var server = mc.getSingleplayerServer();
+        if (server == null || DistantGenerationManager.isGroundworkPresent() || !VoxyConfig.CONFIG.enabled
+                || !VoxyConfig.CONFIG.distantGenEnabled || !VoxyConfig.CONFIG.ingestEnabled
+                || !(VoxyCommon.getInstance() instanceof VoxyClientInstance)) {
+            String reason = server == null ? "requires an integrated server" :
+                    DistantGenerationManager.isGroundworkPresent() ? "Groundwork is installed" : "Voxy, ingest or generation is disabled";
+            src.sendSuccess(() -> Component.literal("Distant generation inactive: " + reason), false);
             return 0;
         }
-        if (Minecraft.getInstance().getSingleplayerServer() == null) {
-            src.sendSuccess(()->Component.literal("Distant generation only runs on the integrated server (singleplayer/LAN host)"), false);
-            return 0;
-        }
-        src.sendSuccess(()->Component.literal("Distant generation: " + (DistantGenerationManager.isPaused()?"paused":"running")
-                + ", radius " + VoxyConfig.CONFIG.distantGenRadius + " chunks"), false);
-        var lines = DistantGenerationManager.statusLines();
-        if (lines.isEmpty()) {
-            src.sendSuccess(()->Component.literal("  (no active generators yet)"), false);
-        }
-        for (var line : lines) {
-            src.sendSuccess(()->Component.literal("  " + line), false);
-        }
+        server.execute(() -> {
+            var lines = DistantGenerationManager.statusLines();
+            var status = DistantGenerationManager.isPaused() ? "paused" : "running";
+            mc.execute(() -> {
+                if (mc.getSingleplayerServer() != server) return;
+                src.sendSuccess(() -> Component.literal("Distant generation: " + status
+                        + ", radius " + VoxyConfig.CONFIG.distantGenRadius + " chunks"), false);
+                for (var line : lines) src.sendSuccess(() -> Component.literal("  " + line), false);
+            });
+        });
         return 0;
     }
 
     private static int distantGenSetPaused(CommandContext<CommandSourceStack> ctx, boolean pause) {
+        if (Minecraft.getInstance().getSingleplayerServer() == null || DistantGenerationManager.isGroundworkPresent()) {
+            ctx.getSource().sendFailure(Component.literal("Voxy distant generation unavailable"));
+            return 1;
+        }
         DistantGenerationManager.setPaused(pause);
         ctx.getSource().sendSuccess(()->Component.literal("Distant generation " + (pause?"paused":"resumed")), false);
         return 0;
@@ -196,14 +207,18 @@ public class VoxyCommands {
             return 1;
         }
         var dim = level.dimension();
-        //Generator state is owned by the server thread
-        server.execute(()->{
-            var serverLevel = server.getLevel(dim);
-            if (serverLevel != null) {
-                DistantGenerationManager.resetLevel(serverLevel);
+        var mc = Minecraft.getInstance();
+        server.submit(() -> {
+            var target = server.getLevel(dim);
+            return target != null && DistantGenerationManager.resetLevel(target);
+        }).whenComplete((ok, failure) -> mc.execute(() -> {
+            if (mc.getSingleplayerServer() != server) return;
+            if (failure != null || !Boolean.TRUE.equals(ok)) {
+                ctx.getSource().sendFailure(Component.literal("Could not reset distant generation for " + dim.location()));
+            } else {
+                ctx.getSource().sendSuccess(() -> Component.literal("Distant generation progress reset for " + dim.location()), false);
             }
-        });
-        ctx.getSource().sendSuccess(()->Component.literal("Distant generation progress reset for " + dim.location() + " (terrain will re-ingest)"), false);
+        }));
         return 0;
     }
 
@@ -255,6 +270,7 @@ public class VoxyCommands {
     }
 
     private static boolean fileBasedImporter(File directory) {
+        if (!directory.isDirectory()) return false;
         var instance = (VoxyClientInstance)VoxyCommon.getInstance();
         if (instance == null) {
             return false;
@@ -284,7 +300,7 @@ public class VoxyCommands {
             return 1;
         }
 
-        var file = new File(".bobby").toPath().resolve(ctx.getArgument("world_name", String.class)).toFile();
+        var file = Minecraft.getInstance().gameDirectory.toPath().resolve(".bobby").resolve(ctx.getArgument("world_name", String.class)).toFile();
         return fileBasedImporter(file)?0:1;
     }
 
@@ -317,8 +333,8 @@ public class VoxyCommands {
             str = "";
         }
 
-        try {
-            var worlds = Files.list(dir).toList();
+        try (var stream = Files.list(dir)) {
+            var worlds = stream.toList();
             for (var world : worlds) {
                 if (!world.toFile().isDirectory()) {
                     continue;
@@ -344,7 +360,7 @@ public class VoxyCommands {
         }
 
         var name = ctx.getArgument("world_name", String.class);
-        var file = new File("saves").toPath().resolve(name);
+        var file = Minecraft.getInstance().gameDirectory.toPath().resolve("saves").resolve(name);
         name = name.toLowerCase(Locale.ROOT);
         if (name.endsWith("/")) {
             name = name.substring(0, name.length()-1);

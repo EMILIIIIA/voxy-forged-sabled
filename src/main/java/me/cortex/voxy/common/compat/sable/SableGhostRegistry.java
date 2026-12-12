@@ -1,8 +1,8 @@
 package me.cortex.voxy.common.compat.sable;
 
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2LongMap;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
-import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.common.voxelization.VoxelizedSection;
 import me.cortex.voxy.common.voxelization.WorldConversionFactory;
 import me.cortex.voxy.common.world.WorldEngine;
@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
 
 /**
  * Keeps "ghost" voxels in Voxy's LOD store for Sable physics sub-levels (airships/contraptions).
@@ -107,13 +108,55 @@ public final class SableGhostRegistry {
 
     /** Serializes terrain publication against ghost writes touching the same base world section. */
     public static void insertTerrain(WorldEngine engine, VoxelizedSection section, boolean hasTerrainData) {
-        if (hasTerrainData) WorldConversionFactory.mipSection(section, engine.getMapper());
+        insertTerrain(engine, section, hasTerrainData, false);
+    }
+
+    public static void insertTerrain(WorldEngine engine, VoxelizedSection section, boolean hasTerrainData,
+                                     boolean preserveAppearance) {
+        if (hasTerrainData && !preserveAppearance) WorldConversionFactory.mipSection(section, engine.getMapper());
         synchronized (updateLock(engine, section.x, section.y, section.z)) {
+            if (hasTerrainData && preserveAppearance) {
+                preserveMatchingMaterials(engine, section);
+                WorldConversionFactory.mipSection(section, engine.getMapper());
+            }
             SableGhostRegistry registry = REGISTRIES.get(engine);
             if (registry != null && registry.hasGhosts && registry.merge(section)) {
                 WorldConversionFactory.mipSection(section, engine.getMapper());
             }
             WorldUpdater.insertUpdate(engine, section);
+        }
+    }
+
+    // Called only for legacy raw ingests without block entities. A full chunk is always authoritative.
+    private static void preserveMatchingMaterials(WorldEngine engine, VoxelizedSection section) {
+        var previous = readLevel0(engine, section.x, section.y, section.z, true);
+        if (previous == null) return;
+        Mapper mapper = engine.getMapper();
+        for (int i = 0; i < LEVEL0_VOLUME; i++) {
+            long old = previous[i], incoming = section.section[i];
+            if ((old & GHOST_VOXEL_BIT) != 0 || Mapper.isAir(old) || Mapper.isAir(incoming)) continue;
+            int id = Mapper.getBlockId(incoming);
+            int oldId = Mapper.getBlockId(old);
+            if (id == oldId || mapper.getAppearance(id) != null) continue;
+            var painted = mapper.getAppearance(oldId);
+            if (painted != null && painted.shape() == mapper.getBlockStateFromBlockId(id)) {
+                section.section[i] = Mapper.withBlockBiome(incoming, oldId, Mapper.getBiomeId(incoming));
+            }
+        }
+    }
+
+    /** Restore terrain before dropping the registry, including during an in-game toggle. */
+    public static void detach(WorldEngine engine) {
+        detach(engine, true);
+    }
+
+    public static void detach(WorldEngine engine, boolean refreshRenderer) {
+        var registry = REGISTRIES.get(engine);
+        if (registry == null) return;
+        try {
+            if (engine.isLive()) registry.clear(refreshRenderer);
+        } finally {
+            REGISTRIES.remove(engine, registry);
         }
     }
 
@@ -171,6 +214,12 @@ public final class SableGhostRegistry {
      *                      the cells are kept (that is the whole point) but marked stale.
      */
     public void setShipBlocks(final UUID id, final ShipBake bake, final double[] lastPose, final boolean stillPresent) {
+        try (var batch = new RefreshBatch(engine)) {
+            setShipBlocks(id, bake, lastPose, stillPresent, batch);
+        }
+    }
+
+    public void setShipBlocks(UUID id, ShipBake bake, double[] lastPose, boolean stillPresent, RefreshBatch batch) {
         final List<Long> touched = new ArrayList<>();
         synchronized (this.lock) {
             GhostShip ship = this.ships.get(id);
@@ -211,7 +260,7 @@ public final class SableGhostRegistry {
             ship.bakes++;
             this.hasGhosts = !this.sections.isEmpty();
         }
-        this.rebuild(touched);
+        this.rebuild(touched, batch);
     }
 
     /** Marks a structure as no longer known to Sable, keeping its ghost cells. */
@@ -226,6 +275,12 @@ public final class SableGhostRegistry {
 
     /** Forgets a structure and restores the terrain underneath its cells. */
     public void dropShip(final UUID id) {
+        try (var batch = new RefreshBatch(engine)) {
+            dropShip(id, batch);
+        }
+    }
+
+    public void dropShip(UUID id, RefreshBatch batch) {
         final List<Long> touched = new ArrayList<>();
         synchronized (this.lock) {
             final GhostShip ship = this.ships.remove(id);
@@ -243,11 +298,15 @@ public final class SableGhostRegistry {
             }
             this.hasGhosts = !this.sections.isEmpty();
         }
-        this.rebuild(touched);
+        this.rebuild(touched, batch);
     }
 
     /** Forgets every structure and restores the terrain underneath. */
     public void clear() {
+        clear(true);
+    }
+
+    private void clear(boolean refreshRenderer) {
         final List<Long> touched = new ArrayList<>();
         synchronized (this.lock) {
             for (final GhostSection ghost : this.sections.values()) {
@@ -257,17 +316,121 @@ public final class SableGhostRegistry {
             }
             this.ships.clear();
         }
-        this.rebuild(touched);
+        // A real level unload still has to restore and save the terrain. The outgoing
+        // renderer does not need remeshes. In-game disable/clear must still publish.
+        try (var batch = new RefreshBatch(engine, refreshRenderer)) {
+            this.rebuild(touched, batch);
+        }
     }
 
     // ---------------------------------------------------------------------------------------------
     // Section rebuild (write ghost cells into the world, restoring the baseline where they went away)
     // ---------------------------------------------------------------------------------------------
 
-    private void rebuild(final List<Long> sectionKeys) {
+    // Called by the serial unload writer. Keep only keys, never pin an entire ship's
+    // worth of WorldSections. A quick return invalidates the write before notification.
+    public void writeUnloaded(UUID id, ShipBake bake, double[] pose, BooleanSupplier cancelled, RefreshBatch batch) {
+        boolean writing = bake != null && !cancelled.getAsBoolean();
+        try {
+            if (writing) setShipBlocks(id, bake, pose, false, batch);
+            if (!writing || cancelled.getAsBoolean()) {
+                dropShip(id, batch);
+                writing = false;
+            }
+        } catch (RuntimeException | Error failure) {
+            // The writer publishes the combined batch only after all rollbacks.
+            if (writing) {
+                try {
+                    dropShip(id, batch);
+                } catch (RuntimeException cleanup) {
+                    failure.addSuppressed(cleanup);
+                }
+            }
+            throw failure;
+        }
+    }
+
+    /** One publication per changed world section. Confined to the calling thread. */
+    public static final class RefreshBatch implements AutoCloseable {
+        // Low byte: block flags. Next byte: neighbor mask. Third byte: net child mask delta.
+        private static final int CHILD_DELTA = 0xff << 16;
+        private final WorldEngine engine;
+        private final Long2IntOpenHashMap changes;
+        private boolean partialPublication;
+
+        public RefreshBatch(WorldEngine engine) {
+            this(engine, true);
+        }
+
+        private RefreshBatch(WorldEngine engine, boolean refreshRenderer) {
+            this.engine = engine;
+            this.changes = refreshRenderer ? new Long2IntOpenHashMap() : null;
+        }
+
+        private void insert(VoxelizedSection source) {
+            WorldUpdater.insertUpdate(engine, source, (section, flags, neighbors) -> {
+                // WorldUpdater still marks the data dirty for saving on level exit.
+                if (changes == null) return;
+                int bits = changes.get(section.key) | (flags & WorldEngine.UPDATE_TYPE_BLOCK_BIT) | (neighbors << 8);
+                if ((flags & WorldEngine.UPDATE_TYPE_CHILD_EXISTENCE_BIT) != 0) {
+                    // Each propagation toggles exactly one child bit (all eight at L0).
+                    // Removing and replacing that child within this batch cancels out.
+                    int level = section.lvl;
+                    int delta = level == 0 ? 255 : 1 << WorldSection.getChildIndex(
+                            source.x >> level, source.y >> level, source.z >> level);
+                    // Once callbacks have started, rollback must re-notify any
+                    // partially published change instead of cancelling it out.
+                    if (partialPublication) bits |= delta << 16;
+                    else bits ^= delta << 16;
+                }
+                changes.put(section.key, bits);
+            });
+        }
+
+        @Override public void close() {
+            flush();
+        }
+
+        public void flush() {
+            if (changes == null || changes.isEmpty()) return;
+            // Visit descendants before ancestors. An empty branch is removed recursively
+            // by its parent, so never enqueue a second child event for that branch.
+            // Keep block/neighbor invalidations and always notify an empty root.
+            long[] keys = changes.keySet().toLongArray();
+            java.util.Arrays.sort(keys); // WorldEngine stores the level in the high nibble
+            partialPublication = true;
+            for (long key : keys) {
+                int bits = changes.get(key);
+                if (bits == 0) continue;
+                int flags = bits & 255;
+                if ((bits & CHILD_DELTA) != 0) flags |= WorldEngine.UPDATE_TYPE_CHILD_EXISTENCE_BIT;
+                var section = engine.acquire(key);
+                try {
+                    if ((flags & WorldEngine.UPDATE_TYPE_CHILD_EXISTENCE_BIT) != 0
+                            && section.lvl < WorldEngine.MAX_LOD_LAYER && section.getNonEmptyChildren() == 0) {
+                        long parent = WorldEngine.getWorldSectionId(section.lvl + 1,
+                                section.x >> 1, section.y >> 1, section.z >> 1);
+                        int childBit = 1 << WorldSection.getChildIndex(section.x, section.y, section.z);
+                        if ((changes.get(parent) & (childBit << 16)) != 0) {
+                            flags &= ~WorldEngine.UPDATE_TYPE_CHILD_EXISTENCE_BIT;
+                        }
+                    }
+                    // A topology-only change still has to invalidate the geometry cache.
+                    engine.markDirty(section, flags | WorldEngine.UPDATE_TYPE_DONT_SAVE, (bits >>> 8) & 255);
+                } finally {
+                    section.release();
+                }
+            }
+            changes.clear();
+            partialPublication = false;
+        }
+    }
+
+    private void rebuild(final List<Long> sectionKeys, RefreshBatch batch) {
         if (sectionKeys.isEmpty()) {
             return;
         }
+        RuntimeException failure = null;
         for (final Long sectionKey : sectionKeys) {
             final GhostSection ghost;
             Long2LongOpenHashMap wanted;
@@ -284,8 +447,15 @@ public final class SableGhostRegistry {
                     wanted = new Long2LongOpenHashMap(ghost.ghost);
                 }
             }
-            synchronized (updateLock(this.engine, ghost.sx, ghost.sy, ghost.sz)) {
-                this.writeSection(ghost, wanted);
+            try {
+                synchronized (updateLock(this.engine, ghost.sx, ghost.sy, ghost.sz)) {
+                    this.writeSection(ghost, wanted, batch);
+                }
+            } catch (RuntimeException e) {
+                // Keep restoring the remaining sections, even on a partial I/O failure.
+                if (failure == null) failure = e;
+                else if (failure != e) failure.addSuppressed(e);
+                continue;
             }
             synchronized (this.lock) {
                 synchronized (ghost) {
@@ -298,102 +468,106 @@ public final class SableGhostRegistry {
         synchronized (this.lock) {
             this.hasGhosts = !this.sections.isEmpty();
         }
+        if (failure != null) throw failure;
     }
 
-    private void writeSection(final GhostSection ghost, final Long2LongOpenHashMap wanted) {
-        try {
-            final long[] level0 = this.readLevel0(ghost);
-            final Long2LongOpenHashMap knownBaseline;
-            synchronized (ghost) {
-                knownBaseline = new Long2LongOpenHashMap(ghost.baseline);
+    private void writeSection(final GhostSection ghost, final Long2LongOpenHashMap wanted, RefreshBatch batch) {
+        final long[] level0 = readLevel0(this.engine, ghost.sx, ghost.sy, ghost.sz, false);
+        final Long2LongOpenHashMap knownBaseline;
+        synchronized (ghost) {
+            knownBaseline = new Long2LongOpenHashMap(ghost.baseline);
+        }
+        // Cells this structure no longer covers: put the remembered terrain value back.
+        for (final Long2LongMap.Entry entry : knownBaseline.long2LongEntrySet()) {
+            final int idx = (int) entry.getLongKey();
+            if (!wanted.containsKey(idx)) {
+                level0[idx] = entry.getLongValue();
             }
-            // Cells this structure no longer covers: put the remembered terrain value back.
+        }
+        // Apply the current cells. Cells we have no baseline for get the value that was in the
+        // world underneath them right now.
+        final Long2LongOpenHashMap additions = new Long2LongOpenHashMap();
+        for (final Long2LongMap.Entry entry : wanted.long2LongEntrySet()) {
+            final int idx = (int) entry.getLongKey();
+            long underlying = knownBaseline.getOrDefault(idx, level0[idx]);
+            if ((underlying & GHOST_VOXEL_BIT) != 0) {
+                // This can be an old cached ghost read before a new terrain snapshot arrives.
+                underlying = Mapper.airWithLight(Mapper.getLightId(underlying));
+            }
+            if (!Mapper.isAir(underlying)) continue;
+            additions.put(idx, underlying);
+            level0[idx] = entry.getLongValue() | GHOST_VOXEL_BIT;
+        }
+        // Only touch the baseline cells that actually changed, so a terrain ingest that ran
+        // concurrently keeps the fresh values it recorded.
+        synchronized (ghost) {
             for (final Long2LongMap.Entry entry : knownBaseline.long2LongEntrySet()) {
                 final int idx = (int) entry.getLongKey();
                 if (!wanted.containsKey(idx)) {
-                    level0[idx] = entry.getLongValue();
+                    ghost.baseline.remove(idx);
                 }
             }
-            // Apply the current cells. Cells we have no baseline for get the value that was in the
-            // world underneath them right now.
-            final Long2LongOpenHashMap additions = new Long2LongOpenHashMap();
-            for (final Long2LongMap.Entry entry : wanted.long2LongEntrySet()) {
-                final int idx = (int) entry.getLongKey();
-                long underlying = knownBaseline.getOrDefault(idx, level0[idx]);
-                if ((underlying & GHOST_VOXEL_BIT) != 0) {
-                    // This can be an old cached ghost read before a new terrain snapshot arrives.
-                    underlying = Mapper.airWithLight(Mapper.getLightId(underlying));
-                }
-                if (!Mapper.isAir(underlying)) continue;
-                additions.put(idx, underlying);
-                level0[idx] = entry.getLongValue() | GHOST_VOXEL_BIT;
+            for (final Long2LongMap.Entry entry : additions.long2LongEntrySet()) {
+                ghost.baseline.put(entry.getLongKey(), entry.getLongValue());
             }
-            // Only touch the baseline cells that actually changed, so a terrain ingest that ran
-            // concurrently keeps the fresh values it recorded.
-            synchronized (ghost) {
-                for (final Long2LongMap.Entry entry : knownBaseline.long2LongEntrySet()) {
-                    final int idx = (int) entry.getLongKey();
-                    if (!wanted.containsKey(idx)) {
-                        ghost.baseline.remove(idx);
-                    }
-                }
-                for (final Long2LongMap.Entry entry : additions.long2LongEntrySet()) {
-                    ghost.baseline.put(entry.getLongKey(), entry.getLongValue());
-                }
-            }
+        }
 
-            final VoxelizedSection section = new VoxelizedSection(new long[SECTION_ARRAY_SIZE]);
-            System.arraycopy(level0, 0, section.section, 0, LEVEL0_VOLUME);
-            section.lvl0NonAirCount = countNonAir(section.section);
-            section.setPosition(ghost.sx, ghost.sy, ghost.sz);
-            WorldConversionFactory.mipSection(section, this.engine.getMapper());
-            // Mirror terrain ingest: a section the engine has never seen has to be marked active, or
-            // the renderer may not consider it part of the world it draws.
-            this.engine.markActive();
-            WorldUpdater.insertUpdate(this.engine, section);
-            // Nudge the renderer: a section written into a top-level node that was built before it
-            // existed is not picked up until the node re-reads its children. Emitting a
-            // child-existence change for every ancestor makes NodeManager add the new child (and
-            // request its geometry) immediately, instead of waiting for the node to be rebuilt by
-            // player movement.
-            for (int lvl = 1; lvl <= WorldEngine.MAX_LOD_LAYER; lvl++) {
-                final WorldSection parent = this.engine.acquire(lvl, ghost.sx >> (lvl + 1),
-                        ghost.sy >> (lvl + 1), ghost.sz >> (lvl + 1));
-                try {
-                    this.engine.markDirty(parent, WorldEngine.UPDATE_TYPE_CHILD_EXISTENCE_BIT, 0);
-                } catch (final IllegalStateException ignored) {
-                    // world went away mid-write
-                } finally {
-                    parent.release();
-                }
+        final VoxelizedSection section = new VoxelizedSection(new long[SECTION_ARRAY_SIZE]);
+        System.arraycopy(level0, 0, section.section, 0, LEVEL0_VOLUME);
+        section.lvl0NonAirCount = countNonAir(section.section);
+        section.setPosition(ghost.sx, ghost.sy, ghost.sz);
+        WorldConversionFactory.mipSection(section, this.engine.getMapper());
+        // Mirror terrain ingest: a section the engine has never seen has to be marked active, or
+        // the renderer may not consider it part of the world it draws.
+        this.engine.markActive();
+        batch.insert(section);
+    }
+
+    // Called only while opening a world, before any live snapshots have been published.
+    public static boolean removeCachedGhosts(WorldEngine engine, long sectionKey, RefreshBatch batch) {
+        int x = unkeyX(sectionKey), y = unkeyY(sectionKey), z = unkeyZ(sectionKey);
+        synchronized (updateLock(engine, x, y, z)) {
+            long[] data = readLevel0(engine, x, y, z, true);
+            if (data == null) return false;
+            boolean changed = false;
+            for (int i = 0; i < data.length; i++) {
+                if ((data[i] & GHOST_VOXEL_BIT) == 0) continue;
+                data[i] = Mapper.airWithLight(Mapper.getLightId(data[i]));
+                changed = true;
             }
-        } catch (final IllegalStateException e) {
-            // World went away mid-frame (level change) - the registry is discarded with the engine.
-            Logger.warn("[Voxy] Sable LOD: dropping ghost write, world is no longer live");
-        } catch (final Throwable t) {
-            Logger.error("[Voxy] Sable LOD: failed to write ghost section", t);
+            if (changed) {
+                var section = VoxelizedSection.createEmpty().setPosition(x, y, z);
+                System.arraycopy(data, 0, section.section, 0, LEVEL0_VOLUME);
+                section.lvl0NonAirCount = countNonAir(data);
+                WorldConversionFactory.mipSection(section, engine.getMapper());
+                batch.insert(section);
+            }
+            return changed;
         }
     }
 
-    private long[] readLevel0(final GhostSection ghost) {
-        final long[] out = new long[LEVEL0_VOLUME];
-        final WorldSection worldSection = this.engine.acquire(0, ghost.sx >> 1, ghost.sy >> 1, ghost.sz >> 1);
+    private static long[] readLevel0(WorldEngine engine, int sx, int sy, int sz, boolean existingOnly) {
+        final WorldSection worldSection = existingOnly
+                ? engine.acquireIfExists(0, sx >> 1, sy >> 1, sz >> 1)
+                : engine.acquire(0, sx >> 1, sy >> 1, sz >> 1);
+        if (worldSection == null) return null;
         try {
-            final long[] full = worldSection.copyData();
-            final int ox = (ghost.sx & 1) * 16;
-            final int oy = (ghost.sy & 1) * 16;
-            final int oz = (ghost.sz & 1) * 16;
+            final long[] out = new long[LEVEL0_VOLUME];
+            // The update lock covers all eight sub-sections of this acquired world section.
+            final long[] full = worldSection._unsafeGetRawDataArray();
+            final int ox = (sx & 1) * 16;
+            final int oy = (sy & 1) * 16;
+            final int oz = (sz & 1) * 16;
             for (int y = 0; y < 16; y++) {
                 for (int z = 0; z < 16; z++) {
-                    for (int x = 0; x < 16; x++) {
-                        out[(y << 8) | (z << 4) | x] = full[WorldSection.getIndex(ox + x, oy + y, oz + z)];
-                    }
+                    System.arraycopy(full, WorldSection.getIndex(ox, oy + y, oz + z),
+                            out, (y << 8) | (z << 4), 16);
                 }
             }
+            return out;
         } finally {
             worldSection.release();
         }
-        return out;
     }
 
     public int sectionCount() {

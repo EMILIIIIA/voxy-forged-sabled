@@ -2,6 +2,7 @@ package me.cortex.voxy.client.core.rendering;
 
 import com.mojang.blaze3d.platform.GlStateManager;
 import me.cortex.voxy.client.config.VoxyConfig;
+import me.cortex.voxy.client.core.IGetVoxyRenderSystem;
 import net.minecraft.client.Minecraft;
 import org.joml.Matrix4f;
 
@@ -20,6 +21,16 @@ import org.joml.Matrix4f;
 public final class CenterLodRegion {
     private CenterLodRegion() {}
 
+    public static boolean hasRenderer() {
+        if (!VoxyConfig.CONFIG.isRenderingEnabled()) return false;
+        var system = IGetVoxyRenderSystem.getNullable();
+        return system != null && system.isLodPassAvailable();
+    }
+
+    public static float searchDistance(float distance, boolean active) {
+        return active ? Math.max(distance - 16.0f, 16.0f) : distance;
+    }
+
     /**
      * @return the scissor box {@code {x, y, width, height}} (in framebuffer pixels, GL bottom-left
      * origin) of the central vanilla column, or {@code null} when culling is inactive (band wide
@@ -27,7 +38,7 @@ public final class CenterLodRegion {
      */
     public static int[] computeScissor() {
         int pct = VoxyConfig.CONFIG.lodCenterWidthPct;
-        if (pct >= 100) {
+        if (pct >= 100 || !hasRenderer()) {
             return null;//Fast path: 100% never culls anything
         }
 

@@ -3,19 +3,21 @@ package me.cortex.voxy.client.compat.sable;
 import dev.ryanhcode.sable.api.block.BlockEntitySubLevelActor;
 import dev.ryanhcode.sable.api.sublevel.ClientSubLevelContainer;
 import dev.ryanhcode.sable.api.sublevel.SubLevelContainer;
+import dev.ryanhcode.sable.api.sublevel.SubLevelObserver;
+import dev.ryanhcode.sable.sublevel.storage.SubLevelRemovalReason;
 import dev.ryanhcode.sable.companion.math.BoundingBox3dc;
 import dev.ryanhcode.sable.companion.math.Pose3dc;
 import dev.ryanhcode.sable.sublevel.ClientSubLevel;
 import dev.ryanhcode.sable.sublevel.SubLevel;
 import dev.ryanhcode.sable.sublevel.plot.LevelPlot;
 import dev.ryanhcode.sable.sublevel.plot.PlotChunkHolder;
-import dev.ryanhcode.sable.sublevel.render.SubLevelRenderData;
 import me.cortex.voxy.client.config.VoxyConfig;
 import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.common.compat.sable.SableGhostRegistry;
 import me.cortex.voxy.common.world.WorldEngine;
 import me.cortex.voxy.common.world.other.Mapper;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import me.cortex.voxy.commonImpl.WorldIdentifier;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.Holder;
@@ -39,7 +41,6 @@ import org.joml.Matrix4x3d;
 import org.joml.Vector3d;
 
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -75,10 +76,24 @@ final class SableBaker {
     private static int biomeId = -1;
     private static long lastScanTick = -1_000_000L;
     private static int cursor;
+    private static int scanAttempts;
+    private static int scanSuccesses;
+    private static long totalAttempts;
+    private static long totalSuccesses;
     private static boolean warnedNoPlot;
+    // Sable 2.0.6 has addObserver but no removeObserver. Never retain an old world here.
+    private static final java.util.Set<ClientSubLevelContainer> OBSERVED =
+            java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
+    private static ClientSubLevelContainer activeContainer;
+    private static final LinkedHashSet<UUID> manualCaptures = new LinkedHashSet<>();
+    private static final Map<UUID, LinkedHashSet<UUID>> detachedAttachments = new HashMap<>();
+    private static long unloadAttempts, unloadSuccesses;
+    private static SableUnloadWriter unloadWriter;
     private static String loadedWorldId;
+    private static SableGhostStore store;
     private static long lastPersistTick = -1_000_000L;
     private static boolean dirtyGhostFile;
+    private static SableSnapshotWriter snapshotWriter;
 
     private SableBaker() {}
 
@@ -93,6 +108,9 @@ final class SableBaker {
         Matrix4x3d lastOwnerPlot;
         int missingTicks;
         long nextSnapshot;
+        long nextLodUpdate;
+        Matrix4x3d publishedTransform;
+        boolean cellsChanged;
         boolean sampledFrame;
 
         Attachment(UUID parent, Entity entity, net.minecraft.core.BlockPos controller, List<SableAttachments.Cell> cells, long now) {
@@ -109,6 +127,8 @@ final class SableBaker {
         final UUID id;
         double[] pose;
         boolean baked;
+        UUID attachmentParent;
+        boolean legacySnapshot;
         boolean swivel;
         List<SableAttachments.Cell> swivelCells;
         Matrix4x3d latestSwivelTransform;
@@ -117,11 +137,18 @@ final class SableBaker {
         double offsetX;
         double offsetZ;
         boolean offsetKnown;
+        double alternateX;
+        double alternateZ;
         boolean tooBig;
         boolean errorLogged;
+        boolean plotReadFailed;
         int offsetFailures;
         double lastError;
-        long nextForcedBake;
+        // Null until a live capture succeeds, including after a disk restore or manual rebake.
+        Map<Long, ChunkStamp> capturedChunks;
+        // Plot-relative coordinates survive plot relocation. Only require previously occupied chunks.
+        long[] occupiedChunks;
+        long[] publishedChunks;
         int bakes;
         /** Latest bake, kept in memory while the structure is still known to the client. */
         SableGhostRegistry.ShipBake cachedBake;
@@ -139,7 +166,7 @@ final class SableBaker {
         double[] bakeVelocity;
         /** Sable still renders this structure itself right now. */
         boolean sableDrawing = true;
-        int notDrawingScans;
+        int missingRenderDataTicks;
         /** Distance at which Sable last stopped drawing this structure (learned, used as a guard). */
         double sableCutoff = -1;
 
@@ -156,6 +183,160 @@ final class SableBaker {
     // Tick
     // ---------------------------------------------------------------------------------------------
 
+    // Stop-tracking packets use REMOVED too. Capture while the plot still exists,
+    // before SubLevel.onRemove disposes of its chunks and render data.
+    private static final SubLevelObserver UNLOAD_OBSERVER = new SubLevelObserver() {
+        @Override public void onSubLevelAdded(SubLevel raw) {
+            if (raw instanceof ClientSubLevel live) handleEvent(live, false);
+        }
+
+        @Override public void onSubLevelRemoved(SubLevel raw, SubLevelRemovalReason reason) {
+            if (raw instanceof ClientSubLevel live) handleEvent(live, true);
+        }
+    };
+
+    private static SableUnloadWriter writer() {
+        if (unloadWriter == null) unloadWriter = new SableUnloadWriter(engine, store);
+        return unloadWriter;
+    }
+
+    private static boolean pending(UUID id) {
+        return unloadWriter != null && unloadWriter.pending(id);
+    }
+
+    private static void removePublished(UUID id) {
+        if (VoxyConfig.CONFIG.sablePeriodicRefresh && unloadWriter == null) {
+            SableGhostRegistry.of(engine).dropShip(id);
+        } else {
+            // Restored ships can return before the first unload creates the writer.
+            writer().remove(id);
+        }
+        SableGhostRenderer.drop(id);
+    }
+
+    private static void collectWrites() {
+        if (unloadWriter == null) return;
+        unloadWriter.drain(result -> {
+            var tracked = TRACKED.get(result.id());
+            if (tracked == null) return;
+            tracked.cachedBake = tracked.publishedBake = result.bake();
+            tracked.publishedChunks = tracked.occupiedChunks;
+            tracked.cachedPose = tracked.pose = result.pose();
+            tracked.flushedVersion = tracked.cacheVersion;
+            tracked.baked = true;
+            dirtyGhostFile = true;
+            SableGhostRenderer.build(result.id(), result.bake().cellsBySection(), engine.getMapper());
+        });
+    }
+
+    private static void finishWrites() {
+        if (unloadWriter == null) return;
+        try {
+            unloadWriter.close();
+            collectWrites();
+        } finally {
+            unloadWriter = null;
+        }
+    }
+
+    private static void handleEvent(ClientSubLevel live, boolean leaving) {
+        try {
+            if (activeContainer == null || engine == null || !engine.isLive()
+                    || !VoxyConfig.CONFIG.sableCompat || VoxyConfig.CONFIG.sablePeriodicRefresh) return;
+            var mc = Minecraft.getInstance();
+            if (!mc.isSameThread() || mc.level == null || live.getLevel() != mc.level
+                    || SubLevelContainer.getContainer(mc.level) != activeContainer
+                    || live.getUniqueId() == null) return;
+            UUID id = live.getUniqueId();
+            var tracked = TRACKED.computeIfAbsent(id, Tracked::new);
+            tracked.lastSeenTick = mc.level.getGameTime();
+            tracked.goneTicks = 0;
+            if (!leaving) {
+                tracked.present = tracked.sableDrawing = true;
+                tracked.tooBig = tracked.offsetKnown = false;
+                tracked.offsetFailures = 0;
+                if (tracked.baked || pending(id)) {
+                    removePublished(id);
+                    tracked.baked = false;
+                    tracked.publishedBake = null;
+                    dirtyGhostFile = true;
+                }
+                var previous = detachedAttachments.remove(id);
+                if (previous != null) previous.forEach(SableBaker::dropAttachmentGhost);
+                return;
+            }
+
+            manualCaptures.remove(id);
+            tracked.present = tracked.sableDrawing = false;
+            unloadAttempts++;
+            boolean captured = captureOnDemand(mc, live, tracked);
+            if (captured) unloadSuccesses++;
+            tracked.bakeVelocity = null;
+            // A valid unload capture is already queued. Only fall back to a previous
+            // snapshot if Sable could no longer supply any chunk data.
+            if (!captured && tracked.cachedBake != null) flushCache(tracked, true);
+            var it = ATTACHMENTS.values().iterator();
+            while (it.hasNext()) {
+                var attachment = it.next();
+                if (!attachment.parent.equals(id)) continue;
+                it.remove();
+                if (attachment.transform != null && !SableAttachments.isDisassembled(attachment.entity)) {
+                    publishAttachment(attachment);
+                }
+            }
+            tracked.capturedChunks = null;
+            if (!captured && !tracked.baked && tracked.cachedBake == null) TRACKED.remove(id);
+        } catch (RuntimeException | LinkageError failure) {
+            Logger.error("[Voxy] Could not update Sable LOD during tracking change", failure);
+        }
+    }
+
+    private static boolean captureOnDemand(Minecraft mc, ClientSubLevel live, Tracked tracked) {
+        var pose = live.renderPose();
+        if (pose == null) return false;
+        double max = VoxyConfig.CONFIG.sableBakeMaxChunks * 16.0;
+        if (max > 0 && horizontalDistanceSq(mc, pose) > max * max) return false;
+        tracked.tooBig = false;
+        int failures = tracked.offsetFailures;
+        if (bakeToCache(live, pose, tracked)) return true;
+        // A coordinate mismatch selects an alternate offset. At unload there is no next scan.
+        return tracked.offsetFailures > failures && !tracked.tooBig && bakeToCache(live, pose, tracked);
+    }
+
+    private static void tickUnloadMode(Minecraft mc, ClientSubLevelContainer container, long now, int interval) {
+        if (activeContainer != container) {
+            if (!OBSERVED.contains(container)) {
+                container.addObserver(UNLOAD_OBSERVER);
+                OBSERVED.add(container);
+            }
+            activeContainer = container;
+            for (var raw : container.getAllSubLevels()) UNLOAD_OBSERVER.onSubLevelAdded(raw);
+            // Legacy snapshots lack parent IDs. The entity may have joined before
+            // this world opened. Check once, then rely on entity join events.
+            if (TRACKED.values().stream().anyMatch(t -> t.legacySnapshot && t.baked)
+                    && SableAttachments.entityType() != null) {
+                for (var entity : mc.level.entitiesForRendering()) onAttachmentJoin(entity);
+            }
+        }
+        if (!manualCaptures.isEmpty()) {
+            int budget = VoxyConfig.CONFIG.sableMaxBakesPerScan;
+            var it = manualCaptures.iterator();
+            while (it.hasNext() && budget-- > 0) {
+                var id = it.next();
+                it.remove();
+                var raw = container.getSubLevel(id);
+                if (raw instanceof ClientSubLevel live && !live.isRemoved()) {
+                    var tracked = TRACKED.computeIfAbsent(id, Tracked::new);
+                    if (captureOnDemand(mc, live, tracked)) updateHandover(mc, live, tracked);
+                }
+            }
+        }
+        if (VoxyConfig.CONFIG.sableGhostPruneTicks > 0 && now - lastScanTick >= interval) {
+            lastScanTick = now;
+            pruneProvenGoneGhosts(mc, interval);
+        }
+    }
+
     static void tick(final Minecraft minecraft) {
         if (minecraft.level == null) {
             return;
@@ -168,25 +349,32 @@ final class SableBaker {
             container = null;
         }
         final WorldEngine currentEngine = WorldIdentifier.ofEngineNullable(minecraft.level);
-        final String worldId = currentWorldId(minecraft);
-        if (currentEngine != engine || !java.util.Objects.equals(worldId, loadedWorldId)) {
-            // Dimension change / world switch: the previous ghost table belongs to the old engine.
-            persistGhosts();
-            clearTracking();
-            engine = currentEngine;
-            biomeId = -1;
-            loadedWorldId = worldId;
-            restoreGhosts(worldId);
+        if (currentEngine != engine) {
+            closeWorld(true);
+            if (currentEngine == null) return;
+            String worldId = WorldIdentifier.of(minecraft.level).getWorldId();
+            // Publish the final world once, never the transient empty recovery state.
+            try (var batch = new SableGhostRegistry.RefreshBatch(currentEngine)) {
+                store = SableGhostStore.open(currentEngine, worldId, batch);
+                engine = currentEngine;
+                loadedWorldId = worldId;
+                restoreGhosts(worldId, batch);
+            } catch (java.io.IOException e) {
+                throw new java.io.UncheckedIOException("Unable to recover Sable LOD sections", e);
+            }
         }
-        if (engine != null) {
-            maybePersistGhosts(minecraft);
-        }
-        if (engine == null) {
-            return;
-        }
+        if (engine == null) return;
+        if (VoxyConfig.CONFIG.sablePeriodicRefresh) finishWrites();
+        else collectWrites();
+        maybePersistGhosts(minecraft);
 
         final long gameTime = minecraft.level.getGameTime();
         final int interval = Math.max(1, VoxyConfig.CONFIG.sableBakeIntervalTicks);
+        if (!VoxyConfig.CONFIG.sablePeriodicRefresh) {
+            if (container != null) tickUnloadMode(minecraft, container, gameTime, interval);
+            return;
+        }
+        activeContainer = null;
         final List<? extends SubLevel> subLevels = container == null ? List.of() : container.getAllSubLevels();
         final Map<UUID, ClientSubLevel> byId = new HashMap<>(subLevels.size());
         for (final SubLevel raw : subLevels) {
@@ -217,15 +405,17 @@ final class SableBaker {
             SableGhostRegistry.of(engine).markRemoved(tracked.id);
         }
 
-        tickAttachments(minecraft, byId, gameTime);
-        captureNewSwivel(byId, gameTime);
 
+        final int maxBakes = Math.max(1, VoxyConfig.CONFIG.sableMaxBakesPerScan);
         if (gameTime - lastScanTick < interval) {
+            // Capture newly discovered bearings promptly if this scan still has budget.
+            if (scanAttempts < maxBakes) captureNewSwivel(byId);
+            tickAttachments(minecraft, byId, gameTime);
             return;
         }
         lastScanTick = gameTime;
-        int bakesThisScan = 0;
-        final int maxBakes = Math.max(1, VoxyConfig.CONFIG.sableMaxBakesPerScan);
+        scanAttempts = scanSuccesses = 0;
+        captureNewSwivel(byId);
 
         // Round-robin so one huge fleet cannot starve the others.
         final int start = subLevels.isEmpty() ? 0 : Math.floorMod(cursor++, subLevels.size());
@@ -252,9 +442,7 @@ final class SableBaker {
                 continue;
             }
             try {
-                if (handleStructure(minecraft, subLevel, pose, tracked, maxBakes, bakesThisScan)) {
-                    bakesThisScan++;
-                }
+                handleStructure(minecraft, subLevel, pose, tracked, maxBakes);
             } catch (final Throwable t) {
                 if (!tracked.errorLogged) {
                     tracked.errorLogged = true;
@@ -263,6 +451,9 @@ final class SableBaker {
             }
         }
 
+        // The owner can publish a new bake in handleStructure above. Sync its attachments
+        // in this same tick, after iterating TRACKED, since publishing adds entries to it.
+        tickAttachments(minecraft, byId, gameTime);
         pruneProvenGoneGhosts(minecraft, interval);
     }
 
@@ -289,7 +480,8 @@ final class SableBaker {
         final java.util.Iterator<Map.Entry<UUID, Tracked>> iterator = TRACKED.entrySet().iterator();
         while (iterator.hasNext()) {
             final Tracked tracked = iterator.next().getValue();
-            if (tracked.present || tracked.cachedBake == null || tracked.cachedPose == null) {
+            if (tracked.present || ATTACHMENTS.containsKey(tracked.id) || pending(tracked.id)
+                    || tracked.cachedBake == null || tracked.cachedPose == null) {
                 tracked.goneTicks = 0;
                 continue;
             }
@@ -317,8 +509,7 @@ final class SableBaker {
             }
             tracked.goneTicks += interval;
             if (tracked.goneTicks >= graceTicks) {
-                SableGhostRegistry.of(engine).dropShip(tracked.id);
-                SableGhostRenderer.drop(tracked.id);
+                removePublished(tracked.id);
                 dirtyGhostFile = true;
                 iterator.remove();
                 Logger.info("[Voxy] Sable LOD: ghost " + tracked.id + " is gone from where it was left ("
@@ -355,23 +546,16 @@ final class SableBaker {
         if (pose == null || minecraft.player == null) {
             return;
         }
-        final boolean drawing;
-        try {
-            final SubLevelRenderData renderData = subLevel.getRenderData();
-            drawing = !subLevel.isRemoved() && renderData != null && renderData.getVisibleSectionCount() > 0;
-        } catch (final Throwable t) {
-            return;
-        }
-        final double dx = pose.position().x() - minecraft.player.getX();
-        final double dy = pose.position().y() - minecraft.player.getY();
-        final double dz = pose.position().z() - minecraft.player.getZ();
-        final double distanceSq = dx * dx + dy * dy + dz * dz;
-        if (drawing) {
-            tracked.notDrawingScans = 0;
+        // In Sable 2.0.6 the "visible" count is either the allocated section count or
+        // a constant 1. It is not a render handoff signal. Actual removal is handled in tick.
+        if (!subLevel.isRemoved() && subLevel.getRenderData() != null) {
+            tracked.missingRenderDataTicks = 0;
             tracked.sableDrawing = true;
-        } else if (++tracked.notDrawingScans >= 3) {
+            tracked.sableCutoff = -1;
+        } else if (tracked.missingRenderDataTicks < 3 && ++tracked.missingRenderDataTicks == 3) {
+            // Debounce transient renderer rebuilds. Remember only the transition distance.
             tracked.sableDrawing = false;
-            tracked.sableCutoff = Math.sqrt(distanceSq);
+            tracked.sableCutoff = Math.sqrt(horizontalDistanceSq(minecraft, pose));
         }
         if (tracked.swivel && tracked.offsetKnown) {
             tracked.latestSwivelTransform = SableAttachments.plotTransform(pose, tracked.offsetX, tracked.offsetZ);
@@ -380,34 +564,22 @@ final class SableBaker {
         syncPublication(tracked, minecraft, pose);
     }
 
-    private static boolean handleStructure(final Minecraft minecraft, final ClientSubLevel subLevel,
+    private static void handleStructure(final Minecraft minecraft, final ClientSubLevel subLevel,
                                            final Pose3dc pose, final Tracked tracked,
-                                           final int maxBakes, final int bakesThisScan) {
+                                           final int maxBakes) {
         final double distance = horizontalDistanceSq(minecraft, pose);
         final double maxDistance = VoxyConfig.CONFIG.sableBakeMaxChunks > 0
                 ? (double) VoxyConfig.CONFIG.sableBakeMaxChunks * 16.0
                 : Double.MAX_VALUE;
-        final long now = minecraft.level.getGameTime();
-
-        // 1) Always keep a fresh bake in memory while the client still knows the structure. This is
-        //    the part that makes the bridge work at all: Sable deletes the client-side sub-level the
-        //    moment it leaves the player's range, so baking only "out there" would always be too
-        //    late. The bake is NOT written to the world yet - that only happens once the structure
-        //    is handed over (or disappears), which is what keeps it from double-drawing at close
-        //    range.
-        boolean didWork = false;
-        if (!tracked.tooBig && bakesThisScan < maxBakes && distance <= maxDistance * maxDistance) {
-            final boolean due = tracked.cachedBake == null
-                    || !samePose(tracked.cachedPose, pose)
-                    || now >= tracked.nextForcedBake;
-            if (due && bakeToCache(subLevel, pose, tracked)) {
-                tracked.nextForcedBake = now + Math.max(200L, VoxyConfig.CONFIG.sableBakeIntervalTicks * 10L);
-                didWork = true;
+        // In periodic mode keep a snapshot ready for a render handoff before tracking ends.
+        if (!tracked.tooBig && scanAttempts < maxBakes && distance <= maxDistance * maxDistance) {
+            if (tracked.capturedChunks == null || !samePose(tracked.cachedPose, pose)
+                    || plotChanged(subLevel.getPlot(), tracked.capturedChunks)) {
+                bakeToCache(subLevel, pose, tracked);
             }
         }
 
         syncPublication(tracked, minecraft, pose);
-        return didWork;
     }
 
     private static void syncPublication(Tracked tracked, Minecraft minecraft, Pose3dc pose) {
@@ -423,8 +595,7 @@ final class SableBaker {
             return;
         }
         if (tracked.baked) {
-            SableGhostRegistry.of(engine).dropShip(tracked.id);
-            SableGhostRenderer.drop(tracked.id);
+            removePublished(tracked.id);
             tracked.baked = false;
             tracked.publishedBake = null;
             dirtyGhostFile = true;
@@ -459,11 +630,18 @@ final class SableBaker {
             pose = new double[]{pose[0] + shift[0], pose[1] + shift[1], pose[2] + shift[2],
                     pose[3], pose[4], pose[5], pose[6]};
         }
+        if (!VoxyConfig.CONFIG.sablePeriodicRefresh) {
+            var snapshot = bake;
+            writer().submit(tracked.id, pose, () -> snapshot);
+            return;
+        }
+        if (!recordSections(bake)) return;
         SableGhostRegistry.of(engine).setShipBlocks(tracked.id, bake, pose, tracked.present);
         SableGhostRenderer.build(tracked.id, bake.cellsBySection(), engine.getMapper());
         tracked.flushedVersion = tracked.cacheVersion;
         tracked.baked = true;
         tracked.publishedBake = bake;
+        tracked.publishedChunks = tracked.occupiedChunks;
         tracked.pose = pose;
         dirtyGhostFile = true;
     }
@@ -530,31 +708,28 @@ final class SableBaker {
             return Double.MAX_VALUE;
         }
         final double dx = pose.position().x() - minecraft.player.getX();
-        final double dy = pose.position().y() - minecraft.player.getY();
         final double dz = pose.position().z() - minecraft.player.getZ();
-        return dx * dx + dy * dy + dz * dz;
+        return dx * dx + dz * dz;
     }
 
     private static boolean poseChanged(final double[] previous, final Pose3dc pose) {
-        if (previous == null) {
+        if (previous == null || previous.length < 7) {
             return true;
         }
         final double dx = previous[0] - pose.position().x();
         final double dy = previous[1] - pose.position().y();
         final double dz = previous[2] - pose.position().z();
         // 1 block of movement: anything smaller is invisible at LOD range, rebaking it is wasted work.
-        if (dx * dx + dy * dy + dz * dz > 1.0) {
+        final double moved = dx * dx + dy * dy + dz * dz;
+        if (!Double.isFinite(moved) || moved > 1.0) {
             return true;
         }
-        if (previous.length >= 8) {
-            final double dot = Math.abs(previous[3] * pose.orientation().x()
-                    + previous[4] * pose.orientation().y()
-                    + previous[5] * pose.orientation().z()
-                    + previous[6] * pose.orientation().w());
-            // dot ~ 1 means no rotation; 0.9995 is roughly 3.6 degrees.
-            return dot < 0.9995;
-        }
-        return true;
+        final double dot = Math.abs(previous[3] * pose.orientation().x()
+                + previous[4] * pose.orientation().y()
+                + previous[5] * pose.orientation().z()
+                + previous[6] * pose.orientation().w());
+        // q and -q represent the same orientation.
+        return !Double.isFinite(dot) || dot < 0.9995;
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -565,6 +740,13 @@ final class SableBaker {
         TRACKED.clear();
         ATTACHMENTS.clear();
         nextAttachmentScan = 0;
+        cursor = scanAttempts = scanSuccesses = 0;
+        totalAttempts = totalSuccesses = 0;
+        lastScanTick = lastPersistTick = -1_000_000L;
+        activeContainer = null;
+        manualCaptures.clear();
+        detachedAttachments.clear();
+        unloadAttempts = unloadSuccesses = 0;
         PENDING_SWIVELS.clear();
         dirtyGhostFile = false;
     }
@@ -592,18 +774,16 @@ final class SableBaker {
         }
     }
 
-    private static void captureNewSwivel(Map<UUID, ClientSubLevel> live, long now) {
+    private static void captureNewSwivel(Map<UUID, ClientSubLevel> live) {
         var iterator = PENDING_SWIVELS.iterator();
         if (!iterator.hasNext()) return;
         UUID id = iterator.next();
         iterator.remove();
         var child = live.get(id);
         var tracked = TRACKED.get(id);
-        if (child == null || tracked == null || tracked.tooBig) return;
+        if (child == null || tracked == null || tracked.tooBig || tracked.swivelCells != null) return;
         try {
-            if (bakeToCache(child, child.renderPose(), tracked)) {
-                tracked.nextForcedBake = now + 200;
-            }
+            bakeToCache(child, child.renderPose(), tracked);
         } catch (RuntimeException | LinkageError e) {
             SableAttachments.report(e);
         }
@@ -612,12 +792,15 @@ final class SableBaker {
     private static int discoverAttachments(Iterable<? extends Entity> entities, ClientSubLevel expectedOwner, long now, int limit, boolean refresh) {
         var type = SableAttachments.entityType();
         if (type == null || engine == null) return 0;
+        // Periodic discovery can continue next tick. On unload this is our
+        // last opportunity to read every contraption and its final transform.
+        boolean finalCapture = expectedOwner != null && !VoxyConfig.CONFIG.sablePeriodicRefresh;
         int attempted = 0;
         for (Entity entity : entities) {
             if (!type.isInstance(entity) || entity.isRemoved()) continue;
             var id = entity.getUUID();
             var current = ATTACHMENTS.get(id);
-            if (current != null && current.entity == entity && (!refresh || now < current.nextSnapshot)) continue;
+            if (!finalCapture && current != null && current.entity == entity && (!refresh || now < current.nextSnapshot)) continue;
             if (current == null && refresh) continue;
             if (current == null && ATTACHMENTS.size() >= ATTACHMENT_LIMIT) continue;
 
@@ -632,7 +815,8 @@ final class SableBaker {
             var cells = SableAttachments.snapshot(entity, engine.getMapper(), ATTACHMENT_BLOCK_LIMIT);
             if (current != null) current.nextSnapshot = now + 40;
             if (cells.isEmpty()) continue;
-            if (current != null && current.entity == entity && current.parent.equals(parent.getUniqueId())) {
+            if (!finalCapture && current != null && current.entity == entity && current.parent.equals(parent.getUniqueId())) {
+                current.cellsChanged |= !current.cells.equals(cells);
                 current.cells = cells;
                 continue;
             }
@@ -659,17 +843,38 @@ final class SableBaker {
                 min.getMinBlockZ(), max.getMaxBlockX() + 1.0, level.getMaxBuildHeight(), max.getMaxBlockZ() + 1.0);
         // Sable owns the entity storage for plots; the plot query covers entities outside the ordinary visible iterator.
         try {
-            discoverAttachments(level.getEntitiesOfClass(SableAttachments.entityType(), bounds), parent, now, 2, false);
+            int limit = VoxyConfig.CONFIG.sablePeriodicRefresh ? 2 : ATTACHMENT_LIMIT;
+            discoverAttachments(level.getEntitiesOfClass(SableAttachments.entityType(), bounds), parent, now, limit, false);
         } catch (RuntimeException | LinkageError e) {
             SableAttachments.report(e);
         }
     }
 
+    static void onAttachmentJoin(Entity entity) {
+        if (engine == null || !engine.isLive() || VoxyConfig.CONFIG.sablePeriodicRefresh) return;
+        UUID id = entity.getUUID();
+        Tracked previous = TRACKED.get(id);
+        if (previous == null || !previous.legacySnapshot || !previous.baked || previous.present) return;
+        var type = SableAttachments.entityType();
+        if (type != null && type.isInstance(entity)) dropAttachmentGhost(id);
+    }
+
+    private static void linkAttachment(Tracked tracked, UUID parent) {
+        tracked.attachmentParent = parent;
+        detachedAttachments.computeIfAbsent(parent, ignored -> new LinkedHashSet<>()).add(tracked.id);
+    }
+
     private static void dropAttachmentGhost(UUID id) {
         Tracked previous = TRACKED.remove(id);
-        if (previous == null) return;
-        SableGhostRegistry.of(engine).dropShip(id);
-        SableGhostRenderer.drop(id);
+        if (previous == null && !pending(id)) return;
+        if (previous != null && previous.attachmentParent != null) {
+            var ids = detachedAttachments.get(previous.attachmentParent);
+            if (ids != null) {
+                ids.remove(id);
+                if (ids.isEmpty()) detachedAttachments.remove(previous.attachmentParent);
+            }
+        }
+        removePublished(id);
         dirtyGhostFile = true;
     }
 
@@ -704,6 +909,7 @@ final class SableBaker {
             var parent = live.get(attachment.parent);
             var owner = TRACKED.get(attachment.parent);
             if (attachment.entity.isRemoved() && SableAttachments.isDisassembled(attachment.entity)) {
+                dropAttachmentGhost(attachment.id);
                 iterator.remove();
                 continue;
             }
@@ -712,17 +918,42 @@ final class SableBaker {
                 if (!attachment.sampledFrame) updateAttachmentPose(attachment, parent, owner, 1.0f);
                 attachment.sampledFrame = false;
                 attachment.missingTicks = 0;
+                syncLiveAttachment(attachment, owner, now);
                 continue;
             }
             if (parent != null && ++attachment.missingTicks < 6) continue;
             BlockEntity controller = parent != null && attachment.controller != null
                     ? parent.getLevel().getBlockEntity(attachment.controller) : null;
-            if (attachment.transform != null
-                    && (parent == null || owner == null || !owner.sableDrawing
-                    || (!SableAttachments.isStopped(controller) && !returnedToPlot(attachment, parent)))) {
+            if (parent != null && owner != null
+                    && (SableAttachments.isStopped(controller) || returnedToPlot(attachment, parent))) {
+                dropAttachmentGhost(attachment.id);
+            } else if (attachment.transform != null) {
                 publishAttachment(attachment);
             }
             iterator.remove();
+        }
+    }
+
+    private static void syncLiveAttachment(Attachment attachment, Tracked owner, long now) {
+        // A live contraption can outlast its parent's transition to LOD. Follow the actual
+        // published state, including the configured distance override, not entity lifetime.
+        var previous = TRACKED.get(attachment.id);
+        if (!owner.baked) {
+            if (previous != null && attachment.parent.equals(previous.attachmentParent)) {
+                dropAttachmentGhost(attachment.id);
+            }
+            attachment.publishedTransform = null;
+            return;
+        }
+        if (attachment.transform == null) return;
+        if (attachment.publishedTransform != null) {
+            if (now < attachment.nextLodUpdate) return;
+            if (!attachment.cellsChanged && attachment.publishedTransform.equals(attachment.transform, 1e-6)) return;
+        }
+        if (publishAttachment(attachment)) {
+            attachment.publishedTransform = new Matrix4x3d(attachment.transform);
+            attachment.cellsChanged = false;
+            attachment.nextLodUpdate = now + Math.max(1, VoxyConfig.CONFIG.sableBakeIntervalTicks);
         }
     }
 
@@ -748,24 +979,48 @@ final class SableBaker {
         return sampled >= Math.min(3, attachment.cells.size()) && returned * 4 >= sampled * 3;
     }
 
-    private static void publishAttachment(Attachment attachment) {
+    private static boolean publishAttachment(Attachment attachment) {
         var mapper = engine.getMapper();
         boolean propeller = SableAttachments.isPropeller(attachment.entity);
         var transform = propeller ? SableAttachments.alignPropeller(attachment.transform,
                 SableAttachments.propellerAxis(attachment.entity)) : attachment.transform;
         var bake = SableAttachments.voxelize(attachment.cells, transform, resolveBiomeId(mapper), mapper);
-        if (bake.cellCount() == 0) return;
+        if (bake.cellCount() == 0) return false;
         var tracked = new Tracked(attachment.id);
         tracked.cachedBake = bake;
         tracked.cachedPose = new double[]{transform.m30(), transform.m31(), transform.m32(), 0, 0, 0, 1};
         tracked.present = false;
         tracked.sableDrawing = false;
-        TRACKED.put(attachment.id, tracked);
         flushCache(tracked, true);
+        if (VoxyConfig.CONFIG.sablePeriodicRefresh && !tracked.baked) return false;
+        TRACKED.put(attachment.id, tracked);
+        linkAttachment(tracked, attachment.parent);
+        return true;
+    }
+
+    private static void reportPlotFailure(Tracked tracked, Throwable failure) {
+        if (!tracked.plotReadFailed) {
+            tracked.plotReadFailed = true;
+            Logger.warn("[Voxy] Sable LOD: incomplete plot read for " + tracked.id + " (" + failure + ")");
+        }
     }
 
     private static boolean bakeToCache(final ClientSubLevel subLevel, final Pose3dc pose, final Tracked tracked) {
-        final LevelPlot plot = subLevel.getPlot();
+        // Charge work before touching the plot, including exceptions and rejected captures.
+        scanAttempts++;
+        totalAttempts++;
+        final LevelPlot plot;
+        final BoundingBox3dc bounds;
+        final ChunkPos min, max;
+        try {
+            plot = subLevel.getPlot();
+            bounds = subLevel.boundingBox();
+            min = plot == null ? null : plot.getChunkMin();
+            max = plot == null ? null : plot.getChunkMax();
+        } catch (RuntimeException | LinkageError failure) {
+            reportPlotFailure(tracked, failure);
+            return false;
+        }
         if (plot == null) {
             if (!warnedNoPlot) {
                 warnedNoPlot = true;
@@ -776,77 +1031,38 @@ final class SableBaker {
         final Mapper mapper = engine.getMapper();
         final int biome = resolveBiomeId(mapper);
 
+        if (bounds == null || !bounds.center(new Vector3d()).isFinite()
+                || bounds.minX() > bounds.maxX() || bounds.minY() > bounds.maxY() || bounds.minZ() > bounds.maxZ()) {
+            return false;
+        }
+        if (min == null || max == null) return false;
         if (!tracked.offsetKnown) {
-            resolvePlotOffset(plot, pose, subLevel.boundingBox(), tracked);
+            resolvePlotOffset(min, max, pose, bounds, tracked);
+            if (!tracked.offsetKnown) return false;
         }
 
-        final int maxBlocks = Math.max(1024, VoxyConfig.CONFIG.sableMaxBlocksPerShip);
+        final int maxBlocks = Math.clamp(VoxyConfig.CONFIG.sableMaxBlocksPerShip, 1024, VoxyConfig.MAX_SABLE_BLOCKS);
         final BakeCursor cursor = new BakeCursor(mapper, pose, tracked, maxBlocks);
+        if (!tracked.present && !VoxyConfig.CONFIG.sablePeriodicRefresh) {
+            cursor.snapshot = new SableUnloadWriter.Snapshot(pose, tracked.offsetX, tracked.offsetZ, biome);
+        }
 
-        int chunksRead = 0;
-        int holdersSeen = 0;
-        java.util.Collection<PlotChunkHolder> holders;
+        final LongOpenHashSet seen = new LongOpenHashSet();
+        final LongOpenHashSet occupied = new LongOpenHashSet();
+        final boolean complete;
         try {
-            holders = plot.getLoadedChunks();
-        } catch (final Throwable t) {
-            holders = java.util.Collections.emptyList();
-        }
-        if (holders != null) {
-            holdersSeen = holders.size();
-            for (final PlotChunkHolder holder : holders) {
-                final LevelChunk chunk;
-                try {
-                    chunk = holder.getChunk();
-                } catch (final Throwable t) {
-                    continue;
-                }
-                if (chunk == null) {
-                    continue;
-                }
-                chunksRead++;
-                try {
-                    if (!bakeChunk(chunk, cursor)) {
-                        break;
-                    }
-                } catch (final Throwable t) {
-                    Logger.warn("[Voxy] Sable LOD: could not read a plot chunk (" + t + ")");
-                }
-            }
-        }
-
-        // Some Sable builds keep the holder list server-side only, so fall back to walking the plot's
-        // chunk rectangle and asking for chunks directly (bounded, most lookups return null).
-        if (chunksRead == 0) {
-            final ChunkPos min = plot.getChunkMin();
-            final ChunkPos max = plot.getChunkMax();
-            if (min != null && max != null) {
-                int budget = 8192;
-                walk:
-                for (int cx = min.x; cx <= max.x; cx++) {
-                    for (int cz = min.z; cz <= max.z; cz++) {
-                        if (--budget < 0) {
-                            break walk;
-                        }
-                        final LevelChunk chunk;
-                        try {
-                            chunk = plot.getChunk(new ChunkPos(cx, cz));
-                        } catch (final Throwable t) {
-                            continue;
-                        }
-                        if (chunk == null) {
-                            continue;
-                        }
-                        chunksRead++;
-                        try {
-                            if (!bakeChunk(chunk, cursor)) {
-                                break walk;
-                            }
-                        } catch (final Throwable t) {
-                            Logger.warn("[Voxy] Sable LOD: could not read a plot chunk (" + t + ")");
-                        }
-                    }
-                }
-            }
+            complete = visitPlotChunks(plot, min, max, chunk -> {
+                var pos = chunk.getPos();
+                long key = ChunkPos.asLong(pos.x - min.x, pos.z - min.z);
+                if (!seen.add(key)) return false;
+                int before = cursor.blocks;
+                if (!bakeChunk(chunk, cursor)) return false;
+                if (cursor.blocks > before) occupied.add(key);
+                return true;
+            });
+        } catch (RuntimeException | LinkageError failure) {
+            reportPlotFailure(tracked, failure);
+            return false;
         }
 
         final int blocks = cursor.blocks;
@@ -858,23 +1074,52 @@ final class SableBaker {
                     + maxBlocks + ") - LOD bake skipped. Raise the limit in voxy-config.json.");
             return false;
         }
+        if (!complete) return false;
+        if (tracked.occupiedChunks != null) {
+            for (long key : tracked.occupiedChunks) if (!seen.contains(key)) return false;
+        }
+        tracked.plotReadFailed = false;
         if (blocks == 0) {
-            if (tracked.bakes == 0) {
+            // Without any readable chunks, an unloading plot is indistinguishable from an empty one.
+            if (!seen.isEmpty() && (tracked.occupiedChunks != null || (!tracked.baked && tracked.cachedBake == null))) {
+                if (tracked.baked) {
+                    removePublished(tracked.id);
+                    dirtyGhostFile = true;
+                }
+                tracked.baked = false;
+                tracked.publishedBake = tracked.cachedBake = null;
+                tracked.cachedPose = poseArray(pose);
+                tracked.capturedChunks = cursor.stamps;
+                tracked.occupiedChunks = tracked.publishedChunks = null;
+                tracked.swivelCells = null;
+            }
+            if (tracked.bakes == 0 && (seen.isEmpty() || VoxyConfig.CONFIG.sablePeriodicRefresh)) {
                 Logger.warn("[Voxy] Sable LOD: no blocks found for " + tracked.id
-                        + " (plot holders=" + holdersSeen + ", chunks read=" + chunksRead
+                        + " (chunks read=" + seen.size()
                         + ", non-empty sections=" + cursor.sections
-                        + ", plotChunks=" + plot.getChunkMin() + ".." + plot.getChunkMax() + ")");
+                        + ", plotChunks=" + min + ".." + max + ")");
             }
             return false;
         }
-        if (!validateBounds(subLevel, cursor, tracked)) {
+        if (!validateBounds(bounds, cursor, tracked)) {
             return false;
+        }
+
+        if (cursor.snapshot != null) {
+            discoverPlotAttachments(subLevel, subLevel.getLevel().getGameTime());
+            writer().submit(tracked.id, poseArray(pose), cursor.snapshot);
+            tracked.occupiedChunks = occupied.toLongArray();
+            tracked.cachedBake = null;
+            tracked.cacheVersion++;
+            tracked.bakes++;
+            totalSuccesses++;
+            return true;
         }
 
         final SableGhostRegistry.ShipBake bake = cursor.voxels.build(biome);
         if (bake.cellCount() == 0) return false;
 
-        registerBearings(tracked, cursor.bearings);
+        if (VoxyConfig.CONFIG.sablePeriodicRefresh) registerBearings(tracked, cursor.bearings);
         discoverPlotAttachments(subLevel, subLevel.getLevel().getGameTime());
         if (cursor.swivelCells != null) {
             tracked.swivelCells = cursor.swivelCells;
@@ -884,6 +1129,8 @@ final class SableBaker {
         double[] previousPose = tracked.cachedPose;
         tracked.cachedBake = bake;
         tracked.cachedPose = poseArray(pose);
+        tracked.capturedChunks = cursor.stamps;
+        tracked.occupiedChunks = occupied.toLongArray();
         tracked.bakeVelocity = null;
         if (previousPose != null && tracked.lastBakeTick > 0) {
             final long dt = Minecraft.getInstance().level == null ? 0
@@ -898,6 +1145,8 @@ final class SableBaker {
         tracked.lastBakeTick = Minecraft.getInstance().level == null ? 0 : Minecraft.getInstance().level.getGameTime();
         tracked.cacheVersion++;
         tracked.bakes++;
+        scanSuccesses++;
+        totalSuccesses++;
         return true;
     }
 
@@ -907,7 +1156,7 @@ final class SableBaker {
      * the bake is thrown away (nothing is written to the LOD store) and the other candidate offset is
      * tried next scan.
      */
-    private static boolean validateBounds(final ClientSubLevel subLevel, final BakeCursor cursor, final Tracked tracked) {
+    private static boolean validateBounds(final BoundingBox3dc bounds, final BakeCursor cursor, final Tracked tracked) {
         final double spanX = cursor.maxX - cursor.minX + 1.0;
         final double spanY = cursor.maxY - cursor.minY + 1.0;
         final double spanZ = cursor.maxZ - cursor.minZ + 1.0;
@@ -916,21 +1165,22 @@ final class SableBaker {
         final double centerZ = cursor.minZ + spanZ * 0.5;
 
         boolean invalid = spanX > 8192 || spanY > 8192 || spanZ > 8192;
-        final BoundingBox3dc bounds = subLevel.boundingBox();
-        if (!invalid && bounds != null) {
+        if (!invalid) {
             final Vector3d expected = bounds.center(new Vector3d());
             final double dx = centerX - expected.x;
             final double dy = centerY - expected.y;
             final double dz = centerZ - expected.z;
             final double error = Math.sqrt(dx * dx + dy * dy + dz * dz);
             final double tolerance = Math.max(48.0,
-                    Math.max(bounds.width(), Math.max(bounds.height(), bounds.width())) * 1.5 + 16.0);
+                    Math.max(bounds.width(), Math.max(bounds.height(), bounds.length())) * 1.5 + 16.0);
             invalid = error > tolerance;
             if (invalid) {
                 tracked.lastError = error;
             }
         }
         if (!invalid) {
+            tracked.offsetFailures = 0;
+            tracked.lastError = 0;
             return true;
         }
         tracked.offsetFailures++;
@@ -940,19 +1190,24 @@ final class SableBaker {
                     + " - baked voxels do not line up with its bounding box (transform mismatch)");
             return false;
         }
-        // Flip the candidate offset and let the next scan try again.
-        tracked.offsetX = -tracked.offsetX;
-        tracked.offsetZ = -tracked.offsetZ;
-        tracked.offsetKnown = true;
+        // The two coordinate spaces differ by the plot origin, not a sign change.
+        final double oldX = tracked.offsetX, oldZ = tracked.offsetZ;
+        tracked.offsetX = tracked.alternateX;
+        tracked.offsetZ = tracked.alternateZ;
+        tracked.alternateX = oldX;
+        tracked.alternateZ = oldZ;
         Logger.warn("[Voxy] Sable LOD: structure " + tracked.id + " baked to the wrong place ("
                 + String.format(java.util.Locale.ROOT, "%.1f", tracked.lastError)
-                + " blocks off) - retrying with the flipped plot offset");
+                + " blocks off) - retrying with the other plot offset");
         return false;
     }
 
     /** Shared state for converting a structure's plot chunks into a single baked snapshot. */
     private static final class BakeCursor {
+        final Map<Long, ChunkStamp> stamps = new HashMap<>();
         final SableVoxelizer voxels = new SableVoxelizer();
+        final SableBlockRotation rotation;
+        SableUnloadWriter.Snapshot snapshot;
         final Mapper mapper;
         final Pose3dc pose;
         final double offsetX;
@@ -977,6 +1232,7 @@ final class SableBaker {
             this.offsetX = tracked.offsetX;
             this.offsetZ = tracked.offsetZ;
             this.maxBlocks = maxBlocks;
+            this.rotation = new SableBlockRotation(mapper, SableAttachments.plotTransform(pose, offsetX, offsetZ));
             this.swivelCells = tracked.swivel ? new ArrayList<>() : null;
         }
 
@@ -984,7 +1240,10 @@ final class SableBaker {
             this.center.set(x + this.offsetX + 0.5, y + 0.5, z + this.offsetZ + 0.5);
             this.pose.transformPosition(this.center, this.center);
             if (!this.center.isFinite()) return;
-            this.voxels.add(this.center, blockId);
+            // Resolve IDs on the capture thread. Swivel cells above retain their local IDs.
+            blockId = this.rotation.apply(blockId);
+            if (this.snapshot != null) this.snapshot.add(x, y, z, blockId);
+            else this.voxels.add(this.center, blockId);
 
             int wx = Mth.floor(this.center.x);
             int wy = Mth.floor(this.center.y);
@@ -999,12 +1258,83 @@ final class SableBaker {
     }
 
     /** @return {@code false} when the structure is larger than the configured block budget. */
+    private record ChunkStamp(Object[] revisions, Map<?, ?> appearances) {
+        ChunkStamp(LevelChunkSection[] sections, Map<?, ?> appearances) {
+            this(new Object[sections.length], appearances);
+            for (int i = 0; i < sections.length; i++) revisions[i] = revision(sections[i]);
+        }
+
+        private static Object revision(LevelChunkSection section) {
+            return section == null ? null : ((SableSectionChanges) section).voxy$sableRevision();
+        }
+
+        boolean matches(LevelChunk chunk) {
+            var sections = chunk.getSections();
+            if (sections.length != revisions.length) return false;
+            for (int i = 0; i < sections.length; i++) {
+                if (revision(sections[i]) != revisions[i]) return false;
+            }
+            // Copycat materials can change without a block state update.
+            return appearances.equals(BlockEntityLodOverrides.collect(chunk));
+        }
+    }
+
+    // A registered holder must be readable. Only a sparse rectangle can have empty slots.
+    private static boolean visitPlotChunks(LevelPlot plot, ChunkPos min, ChunkPos max,
+                                           java.util.function.Predicate<LevelChunk> visit) {
+        var holders = plot.getLoadedChunks();
+        if (holders != null && !holders.isEmpty()) {
+            int expected = holders.size();
+            int visited = 0;
+            for (var holder : holders) {
+                var chunk = holder == null ? null : holder.getChunk();
+                if (chunk == null || !visit.test(chunk)) return false;
+                visited++;
+            }
+            return visited == expected && expected == holders.size();
+        }
+        // Some Sable builds only expose chunks by position. Never commit a truncated walk.
+        long width = (long) max.x - min.x + 1;
+        long depth = (long) max.z - min.z + 1;
+        if (width <= 0 || depth <= 0 || width > 8192L / depth) return false;
+        for (int x = 0; x < width; x++) {
+            for (int z = 0; z < depth; z++) {
+                var pos = new ChunkPos(min.x + x, min.z + z);
+                var chunk = plot.getChunk(pos);
+                if (chunk != null && (!pos.equals(chunk.getPos()) || !visit.test(chunk))) return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean plotChanged(LevelPlot plot, Map<Long, ChunkStamp> stamps) {
+        if (plot == null) return false;
+        try {
+            var min = plot.getChunkMin();
+            var max = plot.getChunkMax();
+            if (min == null || max == null) return false;
+            int[] count = {0};
+            boolean unchanged = visitPlotChunks(plot, min, max, chunk -> {
+                var stamp = stamps.get(chunk.getPos().toLong());
+                count[0]++;
+                return stamp != null && stamp.matches(chunk);
+            });
+            return !unchanged || count[0] != stamps.size();
+        } catch (RuntimeException | LinkageError unavailable) {
+            // Leave the last capture intact until the plot is readable again.
+            return false;
+        }
+    }
+
     private static boolean bakeChunk(final LevelChunk chunk, final BakeCursor cursor) {
         final LevelChunkSection[] sections = chunk.getSections();
         final int minSection = chunk.getLevel().getMinSection();
         final int chunkBlockX = chunk.getPos().x << 4;
         final int chunkBlockZ = chunk.getPos().z << 4;
         final var appearance = BlockEntityLodOverrides.collect(chunk);
+        if (VoxyConfig.CONFIG.sablePeriodicRefresh) {
+            cursor.stamps.put(chunk.getPos().toLong(), new ChunkStamp(sections, appearance));
+        }
         for (var be : chunk.getBlockEntities().values()) {
             if (!be.isRemoved() && SableAttachments.isBearing(be, "SwivelBearingBlockEntity")) {
                 cursor.bearings.add(be);
@@ -1055,19 +1385,13 @@ final class SableBaker {
      * are cheap to test: transform the plot's bounding box both ways and keep the one that lands on
      * the structure's real (already known, world-space) bounding box.
      */
-    private static void resolvePlotOffset(final LevelPlot plot, final Pose3dc pose,
+    private static void resolvePlotOffset(final ChunkPos min, final ChunkPos max, final Pose3dc pose,
                                           final BoundingBox3dc worldBounds, final Tracked tracked) {
-        tracked.offsetKnown = true;
-        if (worldBounds == null) {
+        if (min == null || max == null || min.x > max.x || min.z > max.z) {
             return;
         }
-        final ChunkPos min = plot.getChunkMin();
-        final ChunkPos max = plot.getChunkMax();
-        if (min == null) {
-            return;
-        }
-        final int maxX = max == null ? min.x : max.x;
-        final int maxZ = max == null ? min.z : max.z;
+        final int maxX = max.x;
+        final int maxZ = max.z;
         final double centerX = ((min.getMinBlockX() + (maxX << 4) + 15) * 0.5);
         final double centerZ = ((min.getMinBlockZ() + (maxZ << 4) + 15) * 0.5);
         final Vector3d boundsCenter = worldBounds.center(new Vector3d());
@@ -1076,6 +1400,10 @@ final class SableBaker {
         final double localError = horizontalError(pose, centerX, centerZ,
                 -min.getMinBlockX(), -min.getMinBlockZ(), boundsCenter);
 
+        if (!Double.isFinite(localError) || !Double.isFinite(globalError)) return;
+        tracked.offsetKnown = true;
+        tracked.alternateX = localError < globalError ? 0.0 : -min.getMinBlockX();
+        tracked.alternateZ = localError < globalError ? 0.0 : -min.getMinBlockZ();
         if (localError < globalError) {
             tracked.offsetX = -min.getMinBlockX();
             tracked.offsetZ = -min.getMinBlockZ();
@@ -1140,9 +1468,8 @@ final class SableBaker {
             return false;
         }
         final double dx = pose[0] - minecraft.player.getX();
-        final double dy = pose[1] - minecraft.player.getY();
         final double dz = pose[2] - minecraft.player.getZ();
-        final double distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        final double distance = Math.sqrt(dx * dx + dz * dz);
         // The hull only exists for the band between "Sable stopped drawing" and "Voxy starts
         // drawing" (the vanilla render distance). Outside the band one of the two owns the ship:
         // inside, Sable draws the real thing; beyond, Voxy draws the LOD ghost.
@@ -1152,7 +1479,7 @@ final class SableBaker {
         }
         // Guard against a stale "Sable is not drawing" flag on the way back: Sable resumes drawing
         // around the distance at which it stopped, so once the player is clearly inside that distance
-        // the hull must be gone even if the visible-section count has not caught up yet.
+        // the hull must be gone even if the render data has not caught up yet.
         if (tracked.sableCutoff > 0 && distance < tracked.sableCutoff - 12.0) {
             return false;
         }
@@ -1160,6 +1487,16 @@ final class SableBaker {
     }
 
     static void appendStatus(final List<String> out) {
+        if (VoxyConfig.CONFIG.sablePeriodicRefresh) {
+            out.add("Refresh: periodic change check every " + VoxyConfig.CONFIG.sableBakeIntervalTicks + " ticks");
+        } else {
+            out.add("Refresh: unload only | Unload captures (success/attempts): " + unloadSuccesses + "/" + unloadAttempts);
+            out.add(unloadWriter == null ? "Async LOD: pending 0, written 0, failed 0" : unloadWriter.status());
+        }
+        out.add("Bakes (success/attempts): " + totalSuccesses + "/" + totalAttempts
+                + (VoxyConfig.CONFIG.sablePeriodicRefresh ? ", last scan: " + scanSuccesses + "/" + scanAttempts
+                + ", budget: " + Math.max(1, VoxyConfig.CONFIG.sableMaxBakesPerScan) : ""));
+        if (snapshotWriter != null) out.add("Snapshot: " + snapshotWriter.status());
         out.add("Client structures: " + TRACKED.size() + ", live Create attachments: " + ATTACHMENTS.size());
         if (engine != null) {
             out.addAll(SableGhostRegistry.of(engine).describe());
@@ -1167,26 +1504,45 @@ final class SableBaker {
     }
 
     static int clearGhosts() {
+        finishWrites();
+        // No earlier save may replace the file after clear returns.
+        if (snapshotWriter != null) {
+            snapshotWriter.awaitIdle();
+            snapshotWriter = null;
+        }
         final int sections = engine == null ? 0 : SableGhostRegistry.of(engine).sectionCount();
         if (engine != null) {
             SableGhostRegistry.of(engine).clear();
         }
-        for (final Tracked tracked : TRACKED.values()) {
-            tracked.baked = false;
-            tracked.publishedBake = null;
-            tracked.flushedVersion = tracked.cacheVersion;
-        }
+        // Keep the active observer and live IDs so a manual rebake can still find them.
+        TRACKED.values().removeIf(tracked -> !tracked.present);
+        TRACKED.replaceAll((id, previous) -> new Tracked(id));
+        ATTACHMENTS.clear();
+        manualCaptures.clear();
+        detachedAttachments.clear();
+        PENDING_SWIVELS.clear();
+        nextAttachmentScan = 0;
         SableGhostRenderer.clear();
+        // Do not leave stale ghosts recoverable until the next autosave. Keep the terrain journal.
         dirtyGhostFile = true;
+        try {
+            if (store != null && store.snapshot != null) Files.deleteIfExists(store.snapshot);
+            dirtyGhostFile = false;
+        } catch (java.io.IOException failure) {
+            Logger.error("[Voxy] Sable LOD: failed to remove saved ghosts", failure);
+            return -1;
+        }
         return sections;
     }
 
     static void forceRebake() {
         for (Tracked tracked : TRACKED.values()) {
             if (!tracked.present) continue;
+            if (!VoxyConfig.CONFIG.sablePeriodicRefresh) manualCaptures.add(tracked.id);
             tracked.tooBig = false;
             tracked.offsetFailures = 0;
-            tracked.nextForcedBake = 0;
+            tracked.offsetKnown = false;
+            tracked.capturedChunks = null;
         }
         lastScanTick = -1_000_000L;
         nextAttachmentScan = 0;
@@ -1197,23 +1553,51 @@ final class SableBaker {
     // Persistence: the ghost table survives world reloads
     // ---------------------------------------------------------------------------------------------
 
-    private static final int GHOST_FORMAT = 1;
+    static final int GHOST_FORMAT = 2;
     private static final int MAX_PERSIST_SHIPS = 64;
-    private static final long MAX_PERSIST_CELLS = 2_000_000L;
-    private static final int PERSIST_INTERVAL_TICKS = 600;
+    private static final long DEFAULT_PERSIST_CELLS = 2_000_000L;
 
-    private static String currentWorldId(final Minecraft minecraft) {
-        try {
-            final WorldIdentifier identifier = WorldIdentifier.of(minecraft.level);
-            return identifier == null ? null : identifier.getWorldId();
-        } catch (final Throwable t) {
-            return null;
-        }
+    private static long snapshotCellBudget() {
+        return Math.max(DEFAULT_PERSIST_CELLS,
+                Math.min(VoxyConfig.CONFIG.sableMaxBlocksPerShip, VoxyConfig.MAX_SABLE_BLOCKS));
     }
 
-    private static Path ghostsFile(final String worldId) {
-        final String safe = worldId == null ? "unknown" : worldId.replaceAll("[^A-Za-z0-9._-]", "_");
-        return Minecraft.getInstance().gameDirectory.toPath().resolve("voxysable").resolve("ghosts-" + safe + ".nbt");
+    private static List<Tracked> snapshotsToSave(long budget) {
+        // Stable order across saves. Keep a published structure and its linked attachments together.
+        var groups = new java.util.TreeMap<UUID, List<Tracked>>();
+        for (var tracked : TRACKED.values()) {
+            if (!tracked.baked || tracked.publishedBake == null) continue;
+            UUID root = tracked.attachmentParent == null ? tracked.id : tracked.attachmentParent;
+            groups.computeIfAbsent(root, ignored -> new ArrayList<>()).add(tracked);
+        }
+        var selected = new ArrayList<Tracked>();
+        int skipped = 0;
+        for (var group : groups.values()) {
+            long cells = 0;
+            for (var tracked : group) cells += tracked.publishedBake.cellCount();
+            if (cells > budget || selected.size() + group.size() > MAX_PERSIST_SHIPS) {
+                skipped += group.size();
+                continue;
+            }
+            budget -= cells;
+            selected.addAll(group);
+        }
+        if (skipped > 0) {
+            Logger.warn("[Voxy] Sable LOD: save budget exceeded, " + skipped + " records kept in memory only");
+        }
+        return selected;
+    }
+
+    private static final int PERSIST_INTERVAL_TICKS = 600;
+
+    private static boolean recordSections(SableGhostRegistry.ShipBake bake) {
+        try {
+            store.record(bake);
+            return true;
+        } catch (java.io.IOException e) {
+            Logger.error("[Voxy] Sable LOD: cannot record affected sections, skipping publication", e);
+            return false;
+        }
     }
 
     private static void maybePersistGhosts(final Minecraft minecraft) {
@@ -1225,91 +1609,49 @@ final class SableBaker {
             return;
         }
         lastPersistTick = now;
-        if (dirtyGhostFile) persistGhosts();
+        persistGhosts();
     }
 
-    /** Writes every live ghost's captured cells to {@code <gameDir>/voxysable/ghosts-<world>.nbt}. */
+    /** Publish an immutable view of the selected bakes. No cell traversal or file I/O here. */
     static void persistGhosts() {
-        if (engine == null || loadedWorldId == null || !VoxyConfig.CONFIG.sableGhostPersist) {
-            return;
-        }
-        if (!dirtyGhostFile) return;
+        if (engine == null || loadedWorldId == null || store == null || store.snapshot == null
+                || !VoxyConfig.CONFIG.sableGhostPersist) return;
+        if (!dirtyGhostFile && (snapshotWriter == null || !snapshotWriter.needsRetry())) return;
         try {
-            final CompoundTag root = new CompoundTag();
-            root.putInt("format", GHOST_FORMAT);
-            root.putString("world", loadedWorldId);
-            final ListTag ships = new ListTag();
-            long cellsWritten = 0;
-            int written = 0;
-            for (final Tracked tracked : TRACKED.values()) {
-                if (!tracked.baked || tracked.publishedBake == null) continue;
-                if (written >= MAX_PERSIST_SHIPS || cellsWritten + tracked.publishedBake.cellCount() > MAX_PERSIST_CELLS) {
-                    Logger.warn("[Voxy] Sable LOD: ghost persist budget reached, the rest only lasts this session");
-                    break;
-                }
-                final CompoundTag ship = new CompoundTag();
-                ship.putUUID("id", tracked.id);
-                final double[] pose = tracked.pose;
-                ship.putDouble("x", pose[0]);
-                ship.putDouble("y", pose[1]);
-                ship.putDouble("z", pose[2]);
-                ship.putDouble("qx", pose.length > 3 ? pose[3] : 0.0);
-                ship.putDouble("qy", pose.length > 4 ? pose[4] : 0.0);
-                ship.putDouble("qz", pose.length > 5 ? pose[5] : 0.0);
-                ship.putDouble("qw", pose.length > 6 ? pose[6] : 1.0);
-                final ListTag sections = new ListTag();
-                for (final Map.Entry<Long, Long2LongOpenHashMap> entry : tracked.publishedBake.cellsBySection().entrySet()) {
-                    final Long2LongOpenHashMap cells = entry.getValue();
-                    if (cells.isEmpty()) {
-                        continue;
-                    }
-                    final int[] indices = new int[cells.size()];
-                    final long[] ids = new long[cells.size()];
-                    int i = 0;
-                    for (final it.unimi.dsi.fastutil.longs.Long2LongMap.Entry cell : cells.long2LongEntrySet()) {
-                        indices[i] = (int) cell.getLongKey();
-                        ids[i] = cell.getLongValue();
-                        i++;
-                    }
-                    final CompoundTag section = new CompoundTag();
-                    section.putLong("k", entry.getKey());
-                    section.putIntArray("i", indices);
-                    section.putLongArray("v", ids);
-                    sections.add(section);
-                    cellsWritten += indices.length;
-                }
-                ship.put("sections", sections);
-                ships.add(ship);
-                written++;
+            if (snapshotWriter == null) {
+                snapshotWriter = new SableSnapshotWriter(store.snapshot, loadedWorldId, engine.getMapper());
             }
-            root.put("ships", ships);
-            final Path file = ghostsFile(loadedWorldId);
-            Files.createDirectories(file.getParent());
-            final Path temporary = Files.createTempFile(file.getParent(), "ghosts-", ".tmp");
-            try {
-                try (OutputStream out = Files.newOutputStream(temporary)) {
-                    NbtIo.writeCompressed(root, out);
-                }
-                try {
-                    Files.move(temporary, file, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                } catch (java.nio.file.AtomicMoveNotSupportedException ignored) {
-                    Files.move(temporary, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                }
-                dirtyGhostFile = false;
-            } finally {
-                Files.deleteIfExists(temporary);
+            var ships = new ArrayList<SableSnapshotWriter.Ship>();
+            for (var tracked : snapshotsToSave(snapshotCellBudget())) {
+                // Published bakes and coverage arrays are replaced wholesale, never edited in place.
+                ships.add(new SableSnapshotWriter.Ship(tracked.id, tracked.attachmentParent,
+                        tracked.pose.clone(), tracked.publishedChunks, tracked.publishedBake));
             }
-        } catch (final Throwable t) {
-            Logger.error("[Voxy] Sable LOD: failed to save ghosts", t);
+            snapshotWriter.submit(List.copyOf(ships));
+            dirtyGhostFile = false;
+        } catch (RuntimeException | LinkageError failure) {
+            dirtyGhostFile = true;
+            Logger.error("[Voxy] Sable LOD: failed to queue snapshot", failure);
         }
     }
 
-    private static void restoreGhosts(final String worldId) {
-        if (engine == null || worldId == null || !VoxyConfig.CONFIG.sableGhostPersist) {
+    private static void finishSnapshots() {
+        persistGhosts();
+        if (snapshotWriter == null) return;
+        snapshotWriter.awaitIdle();
+        // One last attempt for a failure that occurred during close. Never retry indefinitely.
+        if (snapshotWriter.needsRetry()) {
+            persistGhosts();
+            snapshotWriter.awaitIdle();
+        }
+        snapshotWriter = null;
+    }
+
+    private static void restoreGhosts(final String worldId, SableGhostRegistry.RefreshBatch batch) {
+        if (engine == null || worldId == null || store.snapshot == null || !VoxyConfig.CONFIG.sableGhostPersist) {
             return;
         }
-        final Path file = ghostsFile(worldId);
+        final Path file = store.snapshot;
         if (!Files.exists(file)) {
             return;
         }
@@ -1321,9 +1663,13 @@ final class SableBaker {
             }
             if (!worldId.equals(root.getString("world"))) return;
             final ListTag ships = root.getList("ships", Tag.TAG_COMPOUND);
-            final int maxBlockId = engine.getMapper().getBlockStateCount();
+            final Mapper mapper = engine.getMapper();
+            final int[] palette = SableGhostStore.Palette.resolve(root.getList("palette", Tag.TAG_COMPOUND), mapper);
+            final int biome = resolveBiomeId(mapper);
             long restoredCells = 0;
-            for (int i = 0; i < Math.min(ships.size(), MAX_PERSIST_SHIPS) && restoredCells < MAX_PERSIST_CELLS; i++) {
+            // A lower current capture limit must not truncate a previously valid file.
+            shipLoop:
+            for (int i = 0; i < Math.min(ships.size(), MAX_PERSIST_SHIPS) && restoredCells < VoxyConfig.MAX_SABLE_BLOCKS; i++) {
                 final CompoundTag ship = ships.getCompound(i);
                 final UUID id;
                 try {
@@ -1341,21 +1687,21 @@ final class SableBaker {
                 for (int j = 0; j < sections.size(); j++) {
                     final CompoundTag section = sections.getCompound(j);
                     final int[] indices = section.getIntArray("i");
-                    final long[] ids = section.getLongArray("v");
-                    if (indices.length == 0 || indices.length > 4096 || indices.length != ids.length) {
+                    final int[] slots = section.getIntArray("v");
+                    if (indices.length == 0 || indices.length > 4096 || indices.length != slots.length) {
                         continue;
                     }
                     final Long2LongOpenHashMap cells = new Long2LongOpenHashMap(indices.length);
                     for (int k = 0; k < indices.length; k++) {
-                        int blockId = Mapper.getBlockId(ids[k]);
-                        if (indices[k] >= 0 && indices[k] < 4096 && blockId > 0 && blockId < maxBlockId) {
-                            cells.put(indices[k], ids[k] & ~SableGhostRegistry.GHOST_VOXEL_BIT);
+                        int slot = slots[k];
+                        if (indices[k] >= 0 && indices[k] < 4096 && slot >= 0 && slot < palette.length && palette[slot] > 0) {
+                            cells.put(indices[k], SableGhostRegistry.voxelId(mapper, palette[slot], biome));
                         }
                     }
                     if (cells.isEmpty()) continue;
                     long key = section.getLong("k");
                     if (cellsBySection.containsKey(key)) continue;
-                    if (count + cells.size() > MAX_PERSIST_CELLS - restoredCells) break;
+                    if (count + cells.size() > VoxyConfig.MAX_SABLE_BLOCKS - restoredCells) continue shipLoop;
                     cellsBySection.put(key, cells);
                     count += cells.size();
                 }
@@ -1364,9 +1710,19 @@ final class SableBaker {
                 }
                 restoredCells += count;
                 final SableGhostRegistry.ShipBake bake = new SableGhostRegistry.ShipBake(cellsBySection, count);
-                SableGhostRegistry.of(engine).setShipBlocks(id, bake, pose, false);
+                if (!recordSections(bake)) continue;
+                SableGhostRegistry.of(engine).setShipBlocks(id, bake, pose, false, batch);
                 SableGhostRenderer.build(id, bake.cellsBySection(), engine.getMapper());
                 final Tracked tracked = TRACKED.computeIfAbsent(id, Tracked::new);
+                if (ship.hasUUID("attachmentParent") && !id.equals(ship.getUUID("attachmentParent"))) {
+                    linkAttachment(tracked, ship.getUUID("attachmentParent"));
+                } else {
+                    tracked.legacySnapshot = true;
+                }
+                var coverage = ship.getLongArray("plotChunks");
+                if (coverage.length > 0 && coverage.length <= VoxyConfig.MAX_SABLE_BLOCKS) {
+                    tracked.occupiedChunks = tracked.publishedChunks = coverage;
+                }
                 tracked.cachedBake = bake;
                 tracked.cachedPose = pose;
                 tracked.cacheVersion++;
@@ -1382,15 +1738,30 @@ final class SableBaker {
         }
     }
 
-    static void onLevelUnload() {
-        SableGhostRenderer.clear();
-        persistGhosts();
-        SableServerRange.restore();
-        clearTracking();
-        engine = null;
-        biomeId = -1;
-        loadedWorldId = null;
-        lastScanTick = -1_000_000L;
-        lastPersistTick = -1_000_000L;
+    private static void closeWorld(boolean refreshRenderer) {
+        try {
+            try {
+                finishWrites();
+            } finally {
+                // Drain all work before releasing this world's mapper or opening another store.
+                finishSnapshots();
+            }
+            if (engine != null) SableGhostRegistry.detach(engine, refreshRenderer);
+        } finally {
+            SableGhostRenderer.clear();
+            clearTracking();
+            engine = null;
+            store = null;
+            biomeId = -1;
+            loadedWorldId = null;
+        }
+    }
+
+    static void onLevelUnload(boolean refreshRenderer) {
+        try {
+            closeWorld(refreshRenderer);
+        } finally {
+            SableServerRange.restore();
+        }
     }
 }

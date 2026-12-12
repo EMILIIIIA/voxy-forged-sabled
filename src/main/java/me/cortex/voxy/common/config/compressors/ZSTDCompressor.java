@@ -41,6 +41,10 @@ public class ZSTDCompressor implements StorageCompressor {
     public MemoryBuffer compress(MemoryBuffer saveData) {
         MemoryBuffer compressedData = new MemoryBuffer((int)ZSTD_COMPRESSBOUND(saveData.size));
         long compressedSize = nZSTD_compressCCtx(COMPRESSION_CTX.get().ptr, compressedData.address, compressedData.size, saveData.address, saveData.size, this.level);
+        if (ZSTD_isError(compressedSize)) {
+            compressedData.free();
+            throw new IllegalStateException(ZSTD_getErrorName(compressedSize));
+        }
         return compressedData.subSize(compressedSize);
     }
 
@@ -49,6 +53,7 @@ public class ZSTDCompressor implements StorageCompressor {
         var decompressed = SCRATCH.get().createUntrackedUnfreeableReference();
         long size = nZSTD_decompressDCtx(DECOMPRESSION_CTX.get().ptr, decompressed.address, decompressed.size, saveData.address, saveData.size);
         //TODO:FIXME: DONT ASSUME IT DOESNT FAIL
+        if (ZSTD_isError(size)) throw new IllegalArgumentException(ZSTD_getErrorName(size));
         return decompressed.subSize(size);
     }
 

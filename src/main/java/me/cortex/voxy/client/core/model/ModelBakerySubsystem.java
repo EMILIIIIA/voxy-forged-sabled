@@ -26,6 +26,8 @@ public class ModelBakerySubsystem {
 
     private final Thread processingThread;
     private volatile boolean isRunning = true;
+    private volatile Throwable processingThreadException;
+
     public ModelBakerySubsystem(Mapper mapper) {
         this.mapper = mapper;
         this.factory = new ModelFactory(mapper, this.storage);
@@ -39,30 +41,42 @@ public class ModelBakerySubsystem {
                 }
             }
         }, "Model factory processor");
+        this.processingThread.setUncaughtExceptionHandler(this::onProcessingFailure);
         this.processingThread.start();
     }
 
+    private void onProcessingFailure(Thread thread, Throwable failure) {
+        this.processingThreadException = failure;
+        this.isRunning = false;
+    }
+
+    private void checkProcessor() {
+        Throwable failure = this.processingThreadException;
+        if (failure != null) throw new RuntimeException("Model factory processor failed", failure);
+    }
+
     public void tick(long totalBudget) {
+        this.checkProcessor();
         long start = System.nanoTime();
         this.factory.tickAndProcessUploads();
-        //Always do 1 iteration minimum
-        Integer i = this.blockIdQueue.poll();
-        if (i != null) {
-            int j = 0;
-            if (i != null) {
-                int fbBinding = glGetInteger(GL_FRAMEBUFFER_BINDING);
-
+        // Charge each connected tile to the ordinary render-thread bake budget.
+        if (this.factory.hasPendingTiles() || !this.blockIdQueue.isEmpty()) {
+            int fbBinding = glGetInteger(GL_FRAMEBUFFER_BINDING);
+            int jobs = 0;
+            try {
                 do {
-                    this.factory.addEntry(i);
-                    j++;
-                    if (4<j&&(totalBudget<(System.nanoTime() - start)+50_000))//20<j||
-                        break;
-                    i = this.blockIdQueue.poll();
-                } while (i != null);
-
-                glBindFramebuffer(GL_FRAMEBUFFER, fbBinding);//This is done here as stops needing to set then unset the fb in the thing 1000x
+                    if (this.factory.hasPendingTiles()) {
+                        this.factory.bakeNextTile();
+                    } else {
+                        Integer id = this.blockIdQueue.poll();
+                        if (id == null) break;
+                        this.factory.addEntry(id);
+                        this.blockIdCount.decrementAndGet();
+                    }
+                } while (++jobs < 5 || totalBudget > (System.nanoTime() - start) + 50_000);
+            } finally {
+                glBindFramebuffer(GL_FRAMEBUFFER, fbBinding);
             }
-            this.blockIdCount.addAndGet(-j);
         }
 
         //TimingStatistics.modelProcess.stop();
@@ -84,6 +98,7 @@ public class ModelBakerySubsystem {
     private final ReentrantLock seenIdsLock = new ReentrantLock();
     private final IntOpenHashSet seenIds = new IntOpenHashSet(6000);//TODO: move to a lock free concurrent hashmap
     public void requestBlockBake(int blockId) {
+        if (!this.isRunning) return;
         if (this.mapper.getBlockStateCount() <= blockId) {
             Logger.error("Error, got bakeing request for out of range state id. StateId: " + blockId + " max id: " + this.mapper.getBlockStateCount(), new Exception());
             return;
@@ -99,6 +114,7 @@ public class ModelBakerySubsystem {
     }
 
     public void addBiome(Mapper.BiomeEntry biomeEntry) {
+        if (!this.isRunning) return;
         this.factory.addBiome(biomeEntry);
     }
 
@@ -115,6 +131,7 @@ public class ModelBakerySubsystem {
     }
 
     public boolean areQueuesEmpty() {
+        this.checkProcessor();
         return this.blockIdCount.get()==0 && this.factory.getInflightCount() == 0;
     }
 

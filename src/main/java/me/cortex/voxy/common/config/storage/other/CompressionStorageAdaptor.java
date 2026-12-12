@@ -28,8 +28,11 @@ public class CompressionStorageAdaptor extends DelegatingStorageAdaptor {
     @Override
     public void setSectionData(long key, MemoryBuffer data) {
         var cdata = this.compressor.compress(data);
-        this.delegate.setSectionData(key, cdata);
-        cdata.free();
+        try {
+            this.delegate.setSectionData(key, cdata);
+        } finally {
+            cdata.free();
+        }
     }
 
     @Override

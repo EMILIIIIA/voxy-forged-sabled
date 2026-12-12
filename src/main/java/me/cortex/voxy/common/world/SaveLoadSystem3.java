@@ -74,6 +74,8 @@ public class SaveLoadSystem3 {
     }
 
     public static boolean deserialize(WorldSection section, MemoryBuffer data) {
+        final long headerAndIndices = 16L + WorldSection.SECTION_VOLUME * 2L;
+        if (data.size < headerAndIndices) return false;
         long ptr = data.address;
         long key = MemoryUtil.memGetLong(ptr); ptr += 8;
 
@@ -84,25 +86,21 @@ public class SaveLoadSystem3 {
         }
 
         final long metadata = MemoryUtil.memGetLong(ptr); ptr += 8;
-        section.nonEmptyChildren = (byte) ((metadata>>>16)&0xFF);
-        final long lutBasePtr = ptr + WorldSection.SECTION_VOLUME * 2;
-        if (section.lvl == 0) {
-            int nonEmptyBlockCount = 0;
-            final var blockData = section.data;
-            for (int i = 0; i < WorldSection.SECTION_VOLUME; i++) {
-                final short lutId = MemoryUtil.memGetShort(ptr); ptr += 2;
-                final long blockId = MemoryUtil.memGetLong(lutBasePtr + Short.toUnsignedLong(lutId) * 8L);
-                nonEmptyBlockCount += Mapper.isAir(blockId) ? 0 : 1;
-                blockData[i] = blockId;
-            }
-            section.nonEmptyBlockCount = nonEmptyBlockCount;
-        } else {
-            final var blockData = section.data;
-            for (int i = 0; i < WorldSection.SECTION_VOLUME; i++) {
-                blockData[i] = MemoryUtil.memGetLong(lutBasePtr + Short.toUnsignedLong(MemoryUtil.memGetShort(ptr)) * 8L);ptr += 2;
-            }
+        int lutSize = (int) (metadata & 0xFFFF);
+        if (lutSize == 0 || lutSize > WorldSection.SECTION_VOLUME
+                || data.size != headerAndIndices + lutSize * 8L) return false;
+        final long lutBasePtr = data.address + headerAndIndices;
+        int nonEmptyBlockCount = 0;
+        for (int i = 0; i < WorldSection.SECTION_VOLUME; i++) {
+            int index = Short.toUnsignedInt(MemoryUtil.memGetShort(ptr));
+            if (index >= lutSize) return false;
+            ptr += 2;
+            long block = MemoryUtil.memGetLong(lutBasePtr + index * 8L);
+            section.data[i] = block;
+            if (section.lvl == 0 && !Mapper.isAir(block)) nonEmptyBlockCount++;
         }
-        ptr = lutBasePtr + (metadata & 0xFFFF) * 8L;
+        section.nonEmptyChildren = (byte) (metadata >>> 16);
+        if (section.lvl == 0) section.nonEmptyBlockCount = nonEmptyBlockCount;
         return true;
     }
 }

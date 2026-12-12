@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased - Sable sub-level LOD bridge
+## 1.1.5 — 2026-12-13
+
+- Fixed high-altitude ocean flicker when looking straight down and flying vertically beyond the vanilla water render range. Low-altitude flicker remains under observation.
+- Improved Sable structure and attachment handoff, snapshot persistence and recovery. Set `sable_periodic_refresh` to `false` to capture on tracking loss and publish asynchronously. Periodic change checks remain enabled by default.
+- Fixed copycat stairs and bearing faces, added connected textures for supported Create blocks, and separated models with different render properties.
+- Added opt-in Iris state capture for recovery after rendering errors. `iris_full_state_capture` defaults to `false`.
+- Improved handling of failed saves, imports, distant generation and worker shutdown.
+
+## Earlier Sable sub-level LOD bridge
 
 ### Features
 - **Sable physics structures now render at LOD distance and survive Sable unloading them.** When Sable is

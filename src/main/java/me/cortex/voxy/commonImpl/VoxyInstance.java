@@ -113,8 +113,11 @@ public abstract class VoxyInstance {
         }
         if (world == null) {//If the cached world is null, try get from the active worlds
             long stamp = this.activeWorldLock.readLock();
-            world = this.activeWorlds.get(identifier);
-            this.activeWorldLock.unlockRead(stamp);
+            try {
+                world = this.activeWorlds.get(identifier);
+            } finally {
+                this.activeWorldLock.unlockRead(stamp);
+            }
             if (world != null) {//Setup cache
                 identifier.cachedEngineObject = new WeakReference<>(world);
             }
@@ -142,23 +145,23 @@ public abstract class VoxyInstance {
             return world;
         }
         long stamp = this.activeWorldLock.writeLock();
+        try {
+            if (!this.isRunning) {
+                Logger.error("Tried getting world object on voxy instance but its not running");
+                return null;
+            }
 
-        if (!this.isRunning) {
-            Logger.error("Tried getting world object on voxy instance but its not running");
+            world = this.activeWorlds.get(identifier);
+            if (world == null) {
+                //Create world here
+                world = this.createWorld(identifier);
+            }
+            world.markActive();
+
+            if (incrementRef) world.acquireRef();
+        } finally {
             this.activeWorldLock.unlockWrite(stamp);
-            return null;
         }
-
-        world = this.activeWorlds.get(identifier);
-        if (world == null) {
-            //Create world here
-            world = this.createWorld(identifier);
-        }
-        world.markActive();
-
-        if (incrementRef) world.acquireRef();
-
-        this.activeWorldLock.unlockWrite(stamp);
         identifier.cachedEngineObject = new WeakReference<>(world);
         return world;
     }
@@ -174,7 +177,18 @@ public abstract class VoxyInstance {
             throw new IllegalStateException("Existing world with identifier");
         }
         Logger.info("Creating new world engine: " + identifier.getLongHash() + "@" + System.identityHashCode(this));
-        var world = new WorldEngine(this.createStorage(identifier), this);
+        var storage = this.createStorage(identifier);
+        WorldEngine world;
+        try {
+            world = new WorldEngine(storage, this);
+        } catch (RuntimeException | Error failure) {
+            try {
+                storage.close();
+            } catch (Exception closeFailure) {
+                failure.addSuppressed(closeFailure);
+            }
+            throw failure;
+        }
         world.setSaveCallback(this.savingService::enqueueSave);
         this.activeWorlds.put(identifier, world);
         return world;
@@ -184,34 +198,47 @@ public abstract class VoxyInstance {
         List<WorldIdentifier> idleWorlds = null;
         {
             long stamp = this.activeWorldLock.readLock();
-            for (var pair : this.activeWorlds.entrySet()) {
-                if (pair.getValue().isWorldIdle()) {
-                    if (idleWorlds == null) idleWorlds = new ArrayList<>();
-                    idleWorlds.add(pair.getKey());
+            try {
+                for (var pair : this.activeWorlds.entrySet()) {
+                    if (pair.getValue().isWorldIdle()) {
+                        if (idleWorlds == null) idleWorlds = new ArrayList<>();
+                        idleWorlds.add(pair.getKey());
+                    }
                 }
+            } finally {
+                this.activeWorldLock.unlockRead(stamp);
             }
-            this.activeWorldLock.unlockRead(stamp);
         }
 
         if (idleWorlds != null) {
             //Shutdown and clear all idle worlds
             long stamp = this.activeWorldLock.writeLock();
-            for (var id : idleWorlds) {
-                var world = this.activeWorlds.remove(id);
-                if (world == null) continue;//Race condition between unlock read and acquire write
-                if (!world.isWorldIdle()) {this.activeWorlds.put(id, world); continue;}//No longer idle
-                Logger.info("Shutting down idle world: " + id.getLongHash());
-                //If is here close and free the world
-                world.free();
+            try {
+                for (var id : idleWorlds) {
+                    var world = this.activeWorlds.remove(id);
+                    if (world == null) continue;//Race condition between unlock read and acquire write
+                    if (!world.isWorldIdle()) {this.activeWorlds.put(id, world); continue;}//No longer idle
+                    Logger.info("Shutting down idle world: " + id.getLongHash());
+                    //If is here close and free the world
+                    world.free();
+                }
+            } finally {
+                this.activeWorldLock.unlockWrite(stamp);
             }
-            this.activeWorldLock.unlockWrite(stamp);
         }
     }
 
     public void addDebug(List<String> debug) {
         debug.add("MemoryBuffer, Count/Size (mb): " + MemoryBuffer.getCount() + "/" + (MemoryBuffer.getTotalSize()/1_000_000));
         //TODO: fixme, doing this.activeWorlds.values() is not thread safe
-        debug.add("I/S/AWSC: " + this.ingestService.getTaskCount() + "/" + this.savingService.getTaskCount() + "/[" + this.activeWorlds.values().stream().map(a->""+a.getActiveSectionCount()).collect(Collectors.joining(", ")) + "]");//Active world section count
+        long stamp = this.activeWorldLock.readLock();
+        try {
+            String counts = this.activeWorlds.values().stream()
+                    .map(world -> Integer.toString(world.getActiveSectionCount())).collect(Collectors.joining(", "));
+            debug.add("I/S/AWSC: " + this.ingestService.getTaskCount() + "/" + this.savingService.getTaskCount() + "/[" + counts + "]");
+        } finally {
+            this.activeWorldLock.unlockRead(stamp);
+        }
     }
 
     public void shutdown() {
@@ -224,54 +251,28 @@ public abstract class VoxyInstance {
         }
         this.cleanIdle();
 
-        if (!this.activeWorlds.isEmpty()) {
-            long stamp = this.activeWorldLock.readLock();
-            for (var world : this.activeWorlds.values()) {
-                this.importManager.cancelImport(world);
-            }
-            this.activeWorldLock.unlockRead(stamp);
+        List<WorldEngine> closing;
+        long stamp = this.activeWorldLock.writeLock();
+        try {
+            closing = new ArrayList<>(this.activeWorlds.values());
+            this.activeWorlds.clear();
+        } finally {
+            this.activeWorldLock.unlockWrite(stamp);
         }
-
+        for (var world : closing) {
+            this.importManager.cancelImport(world);
+        }
         try {this.ingestService.shutdown();} catch (Exception e) {Logger.error(e);}
         try {this.savingService.shutdown();} catch (Exception e) {Logger.error(e);}
 
-
-        long stamp = this.activeWorldLock.writeLock();
-
-        if (!this.activeWorlds.isEmpty()) {
-            boolean printedNotice = false;
-            for (var world : new ArrayList<>(this.activeWorlds.values())) {
-                if (world.isWorldUsed()) {
-                    if (!printedNotice) {
-                        printedNotice = true;
-                        Logger.error("Not all worlds shutdown, force closing worlds");
-                    }
-                    //Dont hold the write lock while busy-waiting: the worker threads we are waiting on may
-                    // need the lock themselves to release their world refs, which would deadlock the shutdown
-                    this.activeWorldLock.unlockWrite(stamp);
-                    while (world.isWorldUsed()) {
-                        try {
-                            //noinspection BusyWait
-                            Thread.sleep(10);
-                        } catch (InterruptedException e) {
-                            throw new RuntimeException(e);
-                        }
-                    }
-                    stamp = this.activeWorldLock.writeLock();
-                }
-                //Free the world
-                world.free();
+        for (var world : closing) {
+            while (world.isWorldUsed()) {
+                java.util.concurrent.locks.LockSupport.parkNanos(10_000_000L);
             }
-            this.activeWorlds.clear();
+            world.free();
         }
-
         try {this.threadPool.shutdown();} catch (Exception e) {Logger.error(e);}
-
-        if (!this.activeWorlds.isEmpty()) {
-            throw new IllegalStateException("Not all worlds shutdown");
-        }
         Logger.info("Instance shutdown");
-        this.activeWorldLock.unlockWrite(stamp);
     }
 
     public boolean isIngestEnabled(WorldIdentifier worldId) {

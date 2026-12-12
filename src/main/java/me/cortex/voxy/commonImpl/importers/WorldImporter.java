@@ -4,20 +4,16 @@ import com.mojang.serialization.Codec;
 import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.common.thread.Service;
 import me.cortex.voxy.common.thread.ServiceManager;
-import me.cortex.voxy.common.util.MemoryBuffer;
-import me.cortex.voxy.common.util.Pair;
-import me.cortex.voxy.common.util.UnsafeUtil;
 import me.cortex.voxy.common.voxelization.VoxelizedSection;
 import me.cortex.voxy.common.voxelization.WorldConversionFactory;
 import me.cortex.voxy.common.world.WorldEngine;
-import me.cortex.voxy.common.world.WorldUpdater;
+import me.cortex.voxy.common.util.Pair;
+import me.cortex.voxy.common.compat.sable.SableGhostRegistry;
 import net.minecraft.core.Holder;
-import net.minecraft.core.IdMap;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtIo;
 import net.minecraft.nbt.NbtOps;
-import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.Biomes;
@@ -30,453 +26,230 @@ import net.minecraft.world.level.chunk.PalettedContainer.Strategy;
 import net.minecraft.world.level.chunk.PalettedContainerRO;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.chunk.storage.RegionFileVersion;
-import org.apache.commons.compress.archivers.zip.ZipArchiveEntry;
-import org.apache.commons.compress.archivers.zip.ZipFile;
-import org.lwjgl.system.MemoryUtil;
 
+import java.io.BufferedInputStream;
+import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
-import java.nio.channels.Channels;
-import java.nio.channels.FileChannel;
-import java.nio.file.StandardOpenOption;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.concurrent.ConcurrentLinkedDeque;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
-import java.util.function.Consumer;
-import java.util.function.Predicate;
+import java.util.zip.ZipFile;
 
 public class WorldImporter implements IDataImporter {
     private final WorldEngine world;
     private final PalettedContainerRO<Holder<Biome>> defaultBiomeProvider;
     private final Codec<PalettedContainerRO<Holder<Biome>>> biomeCodec;
     private final Codec<PalettedContainer<BlockState>> blockStateCodec;
-    private final AtomicInteger estimatedTotalChunks = new AtomicInteger();//Slowly converges to the true value
-    private final AtomicInteger totalChunks = new AtomicInteger();
-    private final AtomicInteger chunksProcessed = new AtomicInteger();
-
+    private final AtomicInteger submitted = new AtomicInteger();
+    private final AtomicInteger finished = new AtomicInteger();
+    private final AtomicInteger imported = new AtomicInteger();
+    private final AtomicInteger failed = new AtomicInteger();
     private final ConcurrentLinkedDeque<Runnable> jobQueue = new ConcurrentLinkedDeque<>();
     private final Service service;
-
     private volatile boolean isRunning;
-
-    public WorldImporter(WorldEngine worldEngine, Level mcWorld, ServiceManager sm, BooleanSupplier runChecker) {
-        this.world = worldEngine;
-        this.service = sm.createService(()->new Pair<>(()->this.jobQueue.poll().run(), ()->{}), 3, "World importer", runChecker);
-
-        var biomeRegistry = mcWorld.registryAccess().lookupOrThrow(Registries.BIOME);
-        var defaultBiome = biomeRegistry.getOrThrow(Biomes.PLAINS);
-        this.defaultBiomeProvider = new PalettedContainerRO<>() {
-            @Override
-            public Holder<Biome> get(int x, int y, int z) {
-                return defaultBiome;
-            }
-
-            @Override
-            public void getAll(Consumer<Holder<Biome>> action) {
-
-            }
-
-            @Override
-            public void write(FriendlyByteBuf buf) {
-
-            }
-
-            @Override
-            public int getSerializedSize() {
-                return 0;
-            }
-
-            // MC 1.21.1: bitsPerEntry() and copy() removed from interface - methods deleted
-
-            @Override
-            public boolean maybeHas(Predicate<Holder<Biome>> predicate) {
-                return false;
-            }
-
-            @Override
-            public void count(PalettedContainer.CountConsumer<Holder<Biome>> counter) {
-
-            }
-
-            @Override
-            public PalettedContainer<Holder<Biome>> recreate() {
-                return null;
-            }
-
-            @Override
-            public PackedData<Holder<Biome>> pack(IdMap<Holder<Biome>> idMap, Strategy strategy) {
-                return null;
-            }
-        };
-
-        // MC 1.21.1: PalettedContainerFactory removed - need to find correct codec creation API
-        // TODO: Fix codec creation for PalettedContainer in MC 1.21.1
-        this.biomeCodec = null; // Placeholder
-        this.blockStateCodec = null; // Placeholder
-    }
-
-
-    @Override
-    public void runImport(IUpdateCallback updateCallback, ICompletionCallback completionCallback) {
-        if (this.isRunning) {
-            throw new IllegalStateException();
-        }
-        if (this.worker == null) {//Can happen if no files
-            completionCallback.onCompletion(0);
-            return;
-        }
-        this.isRunning = true;
-        this.world.acquireRef();
-        this.updateCallback = updateCallback;
-        this.completionCallback = completionCallback;
-        this.worker.start();
-    }
-
-    @Override
-    public WorldEngine getEngine() {
-        return this.world;
-    }
-
-    private final AtomicBoolean isShutdown = new AtomicBoolean();
-    public void shutdown() {
-        if (this.isShutdown.getAndSet(true)) {
-            return;
-        }
-        this.isRunning = false;
-        if (this.worker != null) {
-            try {
-                this.worker.join();
-            } catch (InterruptedException e) {
-                throw new RuntimeException(e);
-            }
-        }
-        if (this.service.isLive()) {
-            this.world.releaseRef();
-            this.service.shutdown();
-        }
-        //Free all the remaining entries by running the lambda
-        while (!this.jobQueue.isEmpty()) {
-            this.jobQueue.poll().run();
-        }
-    }
-
-    private interface IImporterMethod <T> {
-        void importRegion(T file) throws Exception;
-    }
-
+    private volatile int remainingRegions;
     private volatile Thread worker;
     private IUpdateCallback updateCallback;
-    private ICompletionCallback completionCallback;
-    public void importRegionDirectoryAsync(File directory) {
-        var files = directory.listFiles((dir, name) -> {
-            var sections = name.split("\\.");
-            if (sections.length != 4 || (!sections[0].equals("r")) || (!sections[3].equals("mca"))) {
-                Logger.error("Unknown file: " + name);
-                return false;
+    private Source source = () -> {};
+
+    @FunctionalInterface
+    private interface Source {
+        void read() throws IOException;
+    }
+
+    public WorldImporter(WorldEngine engine, Level level, ServiceManager sm, BooleanSupplier runChecker) {
+        this(engine, level.registryAccess().registryOrThrow(Registries.BIOME), sm, runChecker);
+    }
+
+    WorldImporter(WorldEngine engine, net.minecraft.core.Registry<Biome> biomes, ServiceManager sm, BooleanSupplier runChecker) {
+        this.world = engine;
+        var plains = biomes.getHolderOrThrow(Biomes.PLAINS);
+        this.defaultBiomeProvider = new PalettedContainer<>(biomes.asHolderIdMap(), plains, Strategy.SECTION_BIOMES);
+        this.biomeCodec = PalettedContainer.codecRO(biomes.asHolderIdMap(), biomes.holderByNameCodec(), Strategy.SECTION_BIOMES, plains);
+        this.blockStateCodec = PalettedContainer.codecRW(Block.BLOCK_STATE_REGISTRY, BlockState.CODEC,
+                Strategy.SECTION_STATES, Blocks.AIR.defaultBlockState());
+        this.service = sm.createService(() -> new Pair<>(
+                () -> this.jobQueue.remove().run(), () -> {}), 3, "World importer", runChecker);
+    }
+
+    @Override
+    public synchronized void runImport(IUpdateCallback update, ICompletionCallback completion) {
+        if (worker != null || !service.isLive()) throw new IllegalStateException();
+        world.acquireRef();
+        updateCallback = update;
+        isRunning = true;
+        worker = new Thread(() -> {
+            try {
+                source.read();
+            } catch (Exception e) {
+                failed.incrementAndGet();
+                Logger.error("Could not read import source", e);
+            } finally {
+                while (isRunning && finished.get() != submitted.get()) {
+                    java.util.concurrent.locks.LockSupport.parkNanos(2_000_000L);
+                }
+                try {
+                    service.shutdown();
+                } finally {
+                    jobQueue.clear();
+                    world.releaseRef();
+                    isRunning = false;
+                    if (failed.get() != 0) Logger.warn("Import skipped " + failed.get() + " invalid chunks or regions");
+                    completion.onCompletion(imported.get());
+                }
             }
-            return true;
-        });
-        if (files == null) {
-            return;
+        }, "World importer");
+        worker.start();
+    }
+
+    @Override public WorldEngine getEngine() { return world; }
+
+    @Override public void shutdown() {
+        Thread thread;
+        synchronized (this) {
+            isRunning = false;
+            thread = worker;
+            if (thread == null && service.isLive()) service.shutdown();
         }
-        Arrays.sort(files, File::compareTo);
-        this.importRegionsAsync(files, this::importRegionFile);
+        if (thread != null && thread != Thread.currentThread()) {
+            try {
+                thread.join();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    public boolean isBusy() { return isRunning(); }
+    @Override public boolean isRunning() { return isRunning || (worker != null && worker.isAlive()); }
+
+    private static boolean isRegion(String name) {
+        return name.matches("r\\.-?\\d+\\.-?\\d+\\.mca");
+    }
+
+    public void importRegionDirectoryAsync(File directory) {
+        source = () -> {
+            var files = directory.listFiles(f -> f.isFile() && isRegion(f.getName()));
+            if (files == null) throw new IOException("Cannot list " + directory);
+            Arrays.sort(files);
+            remainingRegions = files.length;
+            for (var f : files) {
+                if (!isRunning) break;
+                try {
+                    readRegion(f.getName(), f.length(), Files.newInputStream(f.toPath()));
+                } catch (Exception e) {
+                    failed.incrementAndGet();
+                    Logger.error("Skipping region " + f, e);
+                }
+                remainingRegions--;
+            }
+        };
     }
 
     public void importZippedRegionDirectoryAsync(File zip, String innerDirectory) {
-        try {
-            innerDirectory = innerDirectory.replace("\\\\", "\\").replace("\\", "/");
-            var file = ZipFile.builder().setFile(zip).get();
-            ArrayList<ZipArchiveEntry> regions = new ArrayList<>();
-            for (var e = file.getEntries(); e.hasMoreElements();) {
-                var entry = e.nextElement();
-                if (entry.isDirectory()||!entry.getName().startsWith(innerDirectory)) {
-                    continue;
-                }
-                var parts = entry.getName().split("/");
-                var name = parts[parts.length-1];
-                var sections = name.split("\\.");
-                if (sections.length != 4 || (!sections[0].equals("r")) || (!sections[3].equals("mca"))) {
-                    Logger.error("Unknown file: " + name);
-                    continue;
-                }
-                regions.add(entry);
-            }
-            this.importRegionsAsync(regions.toArray(ZipArchiveEntry[]::new), (entry)->{
-                if (entry.getSize() == 0) {
-                    return;
-                }
-                var buf = new MemoryBuffer(entry.getSize());
-                try (var channel = Channels.newChannel(file.getInputStream(entry))) {
-                    if (channel.read(buf.asByteBuffer()) != buf.size) {
-                        buf.free();
-                        throw new IllegalStateException("Could not read full zip entry");
-                    }
-                }
-
-                var parts = entry.getName().split("/");
-                var name = parts[parts.length-1];
-                var sections = name.split("\\.");
-
-                try {
-                    this.importRegion(buf, Integer.parseInt(sections[1]), Integer.parseInt(sections[2]));
-                } catch (NumberFormatException e) {
-                    Logger.error("Invalid format for region position, x: \""+sections[1]+"\" z: \"" + sections[2] + "\" skipping region");
-                }
-                buf.free();
-            });
-        } catch (Exception e) {
-            throw new RuntimeException(e);
-        }
-
-    }
-
-    private <T> void importRegionsAsync(T[] regionFiles, IImporterMethod<T> importer) {
-        this.totalChunks.set(0);
-        this.estimatedTotalChunks.set(0);
-        this.chunksProcessed.set(0);
-        this.worker = new Thread(() -> {
-            this.estimatedTotalChunks.addAndGet(regionFiles.length*1024);
-            for (var file : regionFiles) {
-                this.estimatedTotalChunks.addAndGet(-1024);
-                try {
-                    importer.importRegion(file);
-                } catch (Exception e) {
-                    throw new RuntimeException(e);
-                }
-                while ((this.totalChunks.get()-this.chunksProcessed.get() > 10_000) && this.isRunning) {
+        String folder = innerDirectory.replace('\\', '/').replaceAll("^/+|/+$", "");
+        String prefix = folder.isEmpty() ? "" : folder + "/";
+        source = () -> {
+            try (var file = new ZipFile(zip)) {
+                var regions = file.stream().filter(e -> !e.isDirectory() && e.getName().startsWith(prefix)
+                        && isRegion(e.getName().substring(prefix.length()))).toList();
+                remainingRegions = regions.size();
+                for (var entry : regions) {
+                    if (!isRunning) break;
                     try {
-                        Thread.sleep(1);
-                    } catch (InterruptedException e) {
-                        throw new RuntimeException(e);
+                        readRegion(entry.getName().substring(prefix.length()), entry.getSize(), file.getInputStream(entry));
+                    } catch (Exception e) {
+                        failed.incrementAndGet();
+                        Logger.error("Skipping region " + entry.getName(), e);
                     }
+                    remainingRegions--;
                 }
-                if (!this.isRunning) {
-                    this.service.blockTillEmpty();
-                    this.completionCallback.onCompletion(this.totalChunks.get());
-                    this.worker = null;
-                    return;
-                }
-            }
-            this.service.blockTillEmpty();
-            while (this.chunksProcessed.get() != this.totalChunks.get() && this.isRunning) {
-                Thread.yield();
-                try {
-                    Thread.sleep(10);
-                } catch (InterruptedException e) {
-                    throw new RuntimeException(e);
-                }
-            }
-            if (!this.isShutdown.getAndSet(true)) {
-                this.worker = null;
-                this.service.shutdown();
-                this.world.releaseRef();
-            }
-            this.completionCallback.onCompletion(this.totalChunks.get());
-        });
-        this.worker.setName("World importer");
-    }
-
-    public boolean isBusy() {
-        return this.isRunning || this.worker != null;
-    }
-
-    public boolean isRunning() {
-        return this.isRunning || (this.worker != null && this.worker.isAlive());
-    }
-
-    private void importRegionFile(File file) throws IOException {
-        var name = file.getName();
-        var sections = name.split("\\.");
-        if (sections.length != 4 || (!sections[0].equals("r")) || (!sections[3].equals("mca"))) {
-            Logger.error("Unknown file: " + name);
-            throw new IllegalStateException();
-        }
-        int rx = 0;
-        int rz = 0;
-        try {
-            rx = Integer.parseInt(sections[1]);
-            rz = Integer.parseInt(sections[2]);
-        } catch (NumberFormatException e) {
-            Logger.error("Invalid format for region position, x: \""+sections[1]+"\" z: \"" + sections[2] + "\" skipping region");
-            return;
-        }
-        try (var fileStream = FileChannel.open(file.toPath(), StandardOpenOption.READ)) {
-            if (fileStream.size() == 0) {
-                return;
-            }
-            var fileData = new MemoryBuffer(fileStream.size());
-            if (fileStream.read(fileData.asByteBuffer(), 0) < 8192) {
-                fileData.free();
-                Logger.warn("Header of region file invalid");
-                return;
-            }
-            this.importRegion(fileData, rx, rz);
-            fileData.free();
-        }
-    }
-
-
-    private void importRegion(MemoryBuffer regionFile, int x, int z) {
-        //Find and load all saved chunks
-        if (regionFile.size < 8192) {//File not big enough
-            Logger.warn("Header of region file invalid");
-            return;
-        }
-        for (int idx = 0; idx < 1024; idx++) {
-            int sectorMeta = Integer.reverseBytes(MemoryUtil.memGetInt(regionFile.address+idx*4));//Assumes little endian
-            if (sectorMeta == 0) {
-                //Empty chunk
-                continue;
-            }
-            int sectorStart = sectorMeta>>>8;
-            int sectorCount = sectorMeta&((1<<8)-1);
-
-            if (sectorCount == 0) {
-                continue;
-            }
-
-            //TODO: create memory copy for each section
-            if (regionFile.size < ((sectorCount-1) + sectorStart) * 4096L) {
-                Logger.warn("Cannot access chunk sector as it goes out of bounds. start bytes: " + (sectorStart*4096) + " sector count: " + sectorCount + " fileSize: " + regionFile.size);
-                continue;
-            }
-
-            {
-                long base = regionFile.address + sectorStart * 4096L;
-                int chunkLen = sectorCount * 4096;
-                int m = Integer.reverseBytes(MemoryUtil.memGetInt(base));
-                byte b = MemoryUtil.memGetByte(base + 4L);
-                if (m == 0) {
-                    Logger.error("Chunk is allocated, but stream is missing");
-                } else {
-                    int n = m - 1;
-                    if (regionFile.size < (n + sectorStart*4096L)) {
-                        Logger.warn("Chunk stream to small");
-                    } else if ((b & 128) != 0) {
-                        if (n != 0) {
-                            Logger.error("Chunk has both internal and external streams");
-                        }
-                        Logger.error("Chunk has external stream which is not supported");
-                    } else if (n > chunkLen-5) {
-                        Logger.error("Chunk stream is truncated: expected "+n+" but read " + (chunkLen-5));
-                    } else if (n < 0) {
-                        Logger.error("Declared size of chunk is negative");
-                    } else {
-                        var data = new MemoryBuffer(n).cpyFrom(base + 5);
-                        this.jobQueue.add(()-> {
-                            if (!this.isRunning) {
-                                data.free();
-                                return;
-                            }
-                            try {
-                                try (var decompressedData = this.decompress(b, data)) {
-                                    if (decompressedData == null) {
-                                        Logger.error("Error decompressing chunk data");
-                                    } else {
-                                        var nbt = NbtIo.read(decompressedData);
-                                        this.importChunkNBT(nbt, x, z);
-                                    }
-                                }
-                            } catch (Exception e) {
-                                throw new RuntimeException(e);
-                            } finally {
-                                data.free();
-                            }
-                        });
-                        this.totalChunks.incrementAndGet();
-                        this.estimatedTotalChunks.incrementAndGet();
-                        this.service.execute();
-                    }
-                }
-            }
-        }
-    }
-
-    private static InputStream createInputStream(MemoryBuffer data) {
-        return new InputStream() {
-            private long offset = 0;
-            @Override
-            public int read() {
-                return MemoryUtil.memGetByte(data.address + (this.offset++)) & 0xFF;
-            }
-
-            @Override
-            public int read(byte[] b, int off, int len) {
-                len = Math.min(len, this.available());
-                if (len == 0) {
-                    return -1;
-                }
-                UnsafeUtil.memcpy(data.address+this.offset, len, b, off); this.offset+=len;
-                return len;
-            }
-
-            @Override
-            public int available() {
-                return (int) (data.size-this.offset);
             }
         };
     }
 
-    private DataInputStream decompress(byte flags, MemoryBuffer stream) throws IOException {
-        RegionFileVersion chunkStreamVersion = RegionFileVersion.fromId(flags);
-        if (chunkStreamVersion == null) {
-            Logger.error("Chunk has invalid chunk stream version");
-            return null;
-        } else {
-            return new DataInputStream(chunkStreamVersion.wrap(createInputStream(stream)));
+    // Process sectors in physical order so ZIP entries and ordinary files can be streamed alike.
+    private void readRegion(String name, long size, InputStream input) throws IOException {
+        try (var in = new DataInputStream(new BufferedInputStream(input))) {
+            var parts = name.split("\\.");
+            int rx = Integer.parseInt(parts[1]), rz = Integer.parseInt(parts[2]);
+            if (size < 8192) throw new IOException("Truncated region header");
+            var sectors = new ArrayList<Integer>();
+            for (int i = 0; i < 1024; i++) {
+                int meta = in.readInt();
+                if (meta != 0) sectors.add(meta);
+            }
+            sectors.sort(Integer::compareUnsigned);
+            long position = 4096;
+            for (int meta : sectors) {
+                while (isRunning && submitted.get() - finished.get() >= 1024) {
+                    java.util.concurrent.locks.LockSupport.parkNanos(2_000_000L);
+                }
+                if (!isRunning) break;
+                long start = (meta >>> 8) * 4096L;
+                int bytes = (meta & 255) * 4096;
+                if (start < 8192 || start < position || bytes == 0 || start + 5 > size) {
+                    failed.incrementAndGet();
+                    continue;
+                }
+                in.skipNBytes(start - position);
+                int length = in.readInt();
+                int flags = in.readUnsignedByte();
+                position = start + 5;
+                if (length <= 1 || length > bytes - 4 || start + 4 + length > size || (flags & 128) != 0) {
+                    failed.incrementAndGet();
+                    continue;
+                }
+                var payload = new byte[length - 1];
+                in.readFully(payload);
+                position += payload.length;
+                submitted.incrementAndGet();
+                jobQueue.add(() -> processChunk(payload, flags, rx, rz));
+                service.execute();
+            }
         }
     }
 
-    private void importChunkNBT(CompoundTag chunk, int regionX, int regionZ) {
-        if (!chunk.contains("Status")) {
-            //Its not real so decrement the chunk
-            this.totalChunks.decrementAndGet();
-            return;
-        }
-
-        //Dont process non full chunk sections
-        // MC 1.21.1: CompoundTag.getStringOr() → contains() + getString()
-        var status = ChunkStatus.byName(chunk.contains("Status") ? chunk.getString("Status") : null);
-        if (status != ChunkStatus.FULL && status != ChunkStatus.EMPTY) {//We also import empty since they are from data upgrade
-            this.totalChunks.decrementAndGet();
-            return;
-        }
-
+    private void processChunk(byte[] payload, int flags, int rx, int rz) {
         try {
-            // MC 1.21.1: CompoundTag.getIntOr() → contains() + getInt()
-            int x = chunk.contains("xPos") ? chunk.getInt("xPos") : Integer.MIN_VALUE;
-            int z = chunk.contains("zPos") ? chunk.getInt("zPos") : Integer.MIN_VALUE;
-            if (x>>5 != regionX || z>>5 != regionZ) {
-                Logger.error("Chunk position is not located in correct region, expected: (" + regionX + ", " + regionZ+"), got: " + "(" + (x>>5) + ", " + (z>>5)+"), importing anyway");
-            }
-
-            // MC 1.21.1: CompoundTag.getList() returns ListTag directly (not Optional)
-            for (var sectionE : chunk.getList("sections", 10)) { // Tag type 10 = CompoundTag
-                var section = (CompoundTag) sectionE;
-                // MC 1.21.1: CompoundTag.getIntOr() → contains() + getInt()
-                int y = section.contains("Y") ? section.getInt("Y") : Integer.MIN_VALUE;
-                this.importSectionNBT(x, y, z, section);
+            if (!isRunning) return;
+            var version = RegionFileVersion.fromId(flags);
+            if (version == null) throw new IOException("Unknown region compression " + flags);
+            try (var in = new DataInputStream(version.wrap(new ByteArrayInputStream(payload)))) {
+                if (importChunkNBT(NbtIo.read(in), rx, rz)) imported.incrementAndGet();
             }
         } catch (Exception e) {
-            Logger.error("Exception importing world chunk:",e);
+            if (failed.incrementAndGet() <= 5) Logger.error("Skipping malformed chunk in region " + rx + "," + rz, e);
+        } finally {
+            int done = finished.incrementAndGet();
+            updateCallback.onUpdate(done, (int) Math.min(Integer.MAX_VALUE, submitted.get() + 1024L * remainingRegions));
         }
-
-        this.updateCallback.onUpdate(this.chunksProcessed.incrementAndGet(), this.estimatedTotalChunks.get());
     }
 
-    private static final byte[] EMPTY = new byte[0];
+    private boolean importChunkNBT(CompoundTag chunk, int regionX, int regionZ) {
+        if (!chunk.contains("Status") || !chunk.contains("xPos", 3) || !chunk.contains("zPos", 3)) return false;
+        var status = ChunkStatus.byName(chunk.getString("Status"));
+        if (status != ChunkStatus.FULL && status != ChunkStatus.EMPTY) return false;
+        int x = chunk.getInt("xPos"), z = chunk.getInt("zPos");
+        if (x >> 5 != regionX || z >> 5 != regionZ) return false;
+        boolean any = false;
+        for (var tag : chunk.getList("sections", 10)) {
+            var section = (CompoundTag) tag;
+            if (!section.contains("Y", 99) || section.getCompound("block_states").isEmpty()) continue;
+            importSectionNBT(x, section.getInt("Y"), z, section);
+            any = true;
+        }
+        return any;
+    }
+
     private static final ThreadLocal<VoxelizedSection> SECTION_CACHE = ThreadLocal.withInitial(VoxelizedSection::createEmpty);
     private void importSectionNBT(int x, int y, int z, CompoundTag section) {
-        if (section.getCompound("block_states").isEmpty()) {
-            return;
-        }
-
         // MC 1.21.1: CompoundTag.getByteArray() returns empty byte[] if key not found (not Optional)
         byte[] blockLightData = section.getByteArray("BlockLight");
         byte[] skyLightData = section.getByteArray("SkyLight");
@@ -496,12 +269,7 @@ public class WorldImporter implements IDataImporter {
         }
 
         // MC 1.21.1: getCompound() returns CompoundTag directly, not Optional
-        var blockStatesRes = blockStateCodec.parse(NbtOps.INSTANCE, section.getCompound("block_states"));
-        if (!blockStatesRes.hasResultOrPartial()) {
-            //TODO: if its only partial, it means should try to upgrade the nbt format with datafixerupper probably
-            return;
-        }
-        var blockStates = blockStatesRes.getPartialOrThrow();
+        var blockStates = blockStateCodec.parse(NbtOps.INSTANCE, section.getCompound("block_states")).getPartialOrThrow();
         var biomes = this.defaultBiomeProvider;
         // MC 1.21.1: getCompound() returns CompoundTag directly, check if tag exists
         if (section.contains("biomes")) {
@@ -526,7 +294,6 @@ public class WorldImporter implements IDataImporter {
                 }
         );
 
-        WorldConversionFactory.mipSection(csec, this.world.getMapper());
-        WorldUpdater.insertUpdate(this.world, csec);
+        SableGhostRegistry.insertTerrain(this.world, csec, true);
     }
 }

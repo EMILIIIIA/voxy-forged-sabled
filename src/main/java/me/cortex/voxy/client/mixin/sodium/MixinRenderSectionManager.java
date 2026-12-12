@@ -76,11 +76,12 @@ public class MixinRenderSectionManager {
         index = 2
     )
     private float voxy$cullOutermostVanillaRing(float searchDistance) {
-        float culled = Math.max(searchDistance - 16.0f, 16.0f);
+        boolean active = CenterLodRegion.hasRenderer();
+        float culled = CenterLodRegion.searchDistance(searchDistance, active);
         // Publish the EXACT vanilla cull edge to the LOD-occlusion circle (ChunkBoundRenderer) so the
         // two align perfectly. A fixed -16 on the circle under-shoots this because searchDistance carries
         // a buffer beyond renderDistance*16 - that leftover sliver was the faint residual water bug.
-        ChunkBoundRenderer.VANILLA_CULL_DISTANCE = culled;
+        ChunkBoundRenderer.VANILLA_CULL_DISTANCE = active ? culled : -1.0f;
         return culled;
     }
 
@@ -119,7 +120,7 @@ public class MixinRenderSectionManager {
         index = 0
     )
     private RenderSectionVisitor voxy$bandCullVisitor(RenderSectionVisitor original) {
-        if (!CenterLodRegion.isBandCullActive()) {
+        if (!CenterLodRegion.isBandCullActive() || !CenterLodRegion.hasRenderer()) {
             return original;
         }
         return section -> {
@@ -228,7 +229,7 @@ public class MixinRenderSectionManager {
                 this.cachedChunkStatus = tracker.getOrDefault(key, 0);
             }
             if (this.cachedChunkStatus == 3) {//If this chunk still has surrounding chunks
-                var section = this.level.getChunk(x,z).getSection(y-this.bottomSectionY);
+                var chunk = this.level.getChunk(x, z);
                 var lp = this.level.getLightEngine();
 
                 var csp = SectionPos.of(x,y,z);
@@ -237,7 +238,7 @@ public class MixinRenderSectionManager {
 
                 //Note: we dont do this check and just blindly ingest, it shouldbe ok :tm:
                 //if (blp != null || slp != null)
-                    VoxelIngestService.rawIngest(system.getEngine(), section, x,y,z, blp==null?null:blp.copy(), slp==null?null:slp.copy());
+                    VoxelIngestService.ingestClientSection(system.getEngine(), chunk, y, blp==null?null:blp.copy(), slp==null?null:slp.copy());
             }
         }
 

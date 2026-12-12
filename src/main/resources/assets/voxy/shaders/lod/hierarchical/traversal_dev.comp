@@ -17,6 +17,7 @@ layout(binding = SCENE_UNIFORM_BINDING, std140) uniform SceneUniform {
     uint renderQueueMaxSize;
     uint frameId;
     uint requestQueueSize;
+    int distantWaterSection;
 };
 
 #import <voxy:lod/hierarchical/queue.glsl>

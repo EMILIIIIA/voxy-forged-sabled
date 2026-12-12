@@ -21,12 +21,19 @@ import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.lighting.LayerLightSectionStorage;
 import org.jetbrains.annotations.NotNull;
 
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedDeque;
 
 public class VoxelIngestService {
     private static final ThreadLocal<VoxelizedSection> SECTION_CACHE = ThreadLocal.withInitial(VoxelizedSection::createEmpty);
     private final Service service;
-    private record IngestSection(int cx, int cy, int cz, WorldEngine world, LevelChunkSection section, DataLayer blockLight, DataLayer skyLight, Int2ObjectMap<LodBlockAppearance> appearanceOverrides){}
+    private record IngestSection(int cx, int cy, int cz, WorldEngine world, LevelChunkSection section, DataLayer blockLight, DataLayer skyLight, Int2ObjectMap<LodBlockAppearance> appearanceOverrides,
+                                 CompletableFuture<Void> completion, boolean preserveAppearance) {
+        IngestSection(int cx, int cy, int cz, WorldEngine world, LevelChunkSection section, DataLayer blockLight,
+                      DataLayer skyLight, Int2ObjectMap<LodBlockAppearance> appearanceOverrides) {
+            this(cx, cy, cz, world, section, blockLight, skyLight, appearanceOverrides, null, false);
+        }
+    }
     private final ConcurrentLinkedDeque<IngestSection> ingestQueue = new ConcurrentLinkedDeque<>();
 
     public VoxelIngestService(ServiceManager pool) {
@@ -35,6 +42,16 @@ public class VoxelIngestService {
 
     private void processJob() {
         var task = this.ingestQueue.pop();
+        try {
+            processSection(task);
+            if (task.completion != null) task.completion.complete(null);
+        } catch (RuntimeException | Error failure) {
+            if (task.completion != null) task.completion.completeExceptionally(failure);
+            throw failure;
+        }
+    }
+
+    private static void processSection(IngestSection task) {
         task.world.markActive();
 
         var section = task.section;
@@ -54,7 +71,7 @@ public class VoxelIngestService {
                     task.appearanceOverrides()
             );
             //Re-apply any Sable sub-level structure baked into this section, remembering the terrain underneath it
-            SableGhostRegistry.insertTerrain(task.world, csec, true);
+            SableGhostRegistry.insertTerrain(task.world, csec, true, task.preserveAppearance);
         }
     }
 
@@ -121,6 +138,7 @@ public class VoxelIngestService {
         }
 
         if (allEmpty&&!gotLighting) {
+            boolean queued = false;
             //Special case all empty chunk columns, we need to clear it out
             // MC 1.21.1: LevelChunk.getMinSectionY() → chunk.getLevel().getMinSection()
             i = chunk.getLevel().getMinSection() - 1;
@@ -131,11 +149,13 @@ public class VoxelIngestService {
                 this.ingestQueue.add(new IngestSection(chunk.getPos().x, i, chunk.getPos().z, engine, section, null, null, null));
                 try {
                     this.service.execute();
+                    queued = true;
                 } catch (Exception e) {
                     Logger.error("Executing had an error: assume shutting down, aborting",e);
                     break;
                 }
             }
+            return queued;
         }
 
         if (!gotLighting) {
@@ -188,6 +208,10 @@ public class VoxelIngestService {
 
     public void shutdown() {
         this.service.shutdown();
+        IngestSection task;
+        while ((task = this.ingestQueue.poll()) != null) {
+            if (task.completion != null) task.completion.cancel(false);
+        }
     }
 
     //Utility method to ingest a chunk into the given WorldIdentifier or world
@@ -239,8 +263,42 @@ public class VoxelIngestService {
         return tryIngestChunk(WorldIdentifier.of(chunk.getLevel()), chunk);
     }
 
-    private boolean rawIngest0(WorldEngine engine, LevelChunkSection section, int x, int y, int z, DataLayer bl, DataLayer sl) {
-        this.ingestQueue.add(new IngestSection(x, y, z, engine, section, bl, sl, null));
+    public static CompletableFuture<Void> ingestDistant(WorldEngine engine, LevelChunkSection section,
+                                                        int x, int y, int z, DataLayer bl, DataLayer sl) {
+        return ingestDistant(engine, section, x, y, z, bl, sl, null);
+    }
+
+    public static CompletableFuture<Void> ingestDistant(WorldEngine engine, LevelChunkSection section,
+                                                        int x, int y, int z, DataLayer bl, DataLayer sl,
+                                                        Int2ObjectMap<LodBlockAppearance> overrides) {
+        if (engine == null || !engine.isLive() || engine.instanceIn == null
+                || !engine.instanceIn.isIngestEnabled(null) || !shouldIngestSection(section, x, y, z)) {
+            return CompletableFuture.failedFuture(new IllegalStateException("Distant ingest unavailable"));
+        }
+        var ingest = engine.instanceIn.getIngestService();
+        var completion = new CompletableFuture<Void>();
+        var task = new IngestSection(x, y, z, engine, section, bl, sl, overrides, completion, false);
+        ingest.ingestQueue.add(task);
+        if (ingest.service.isLive()) ingest.service.execute();
+        if (!ingest.service.isLive() && ingest.ingestQueue.remove(task)) completion.cancel(false);
+        return completion;
+    }
+
+    public static boolean ingestClientSection(WorldEngine engine, LevelChunk chunk, int y, DataLayer bl, DataLayer sl) {
+        if (engine == null || !engine.isLive() || engine.instanceIn == null || !engine.instanceIn.isIngestEnabled(null)) return false;
+        int index = y - chunk.getLevel().getMinSection();
+        if (index < 0 || index >= chunk.getSections().length) return false;
+        var section = chunk.getSection(index);
+        var pos = chunk.getPos();
+        if (!shouldIngestSection(section, pos.x, y, pos.z)) return false;
+        return engine.instanceIn.getIngestService().rawIngest0(engine, section, pos.x, y, pos.z, bl, sl,
+                BlockEntityLodOverrides.collectSection(chunk, y), false);
+    }
+
+    private boolean rawIngest0(WorldEngine engine, LevelChunkSection section, int x, int y, int z, DataLayer bl, DataLayer sl,
+                               Int2ObjectMap<LodBlockAppearance> overrides, boolean preserveAppearance) {
+        if (!this.service.isLive()) return false;
+        this.ingestQueue.add(new IngestSection(x, y, z, engine, section, bl, sl, overrides, null, preserveAppearance));
         try {
             this.service.execute();
             return true;
@@ -258,9 +316,10 @@ public class VoxelIngestService {
     }
 
     public static boolean rawIngest(WorldEngine engine, LevelChunkSection section, int x, int y, int z, DataLayer bl, DataLayer sl) {
-        if (!shouldIngestSection(section, x, y, z)) return false;
+        if (engine == null || !engine.isLive() || section == null || !shouldIngestSection(section, x, y, z)) return false;
         if (engine.instanceIn == null) return false;
         if (!engine.instanceIn.isIngestEnabled(null)) return false;//TODO: dont pass in null
-        return engine.instanceIn.getIngestService().rawIngest0(engine, section, x, y, z, bl, sl);
+        // The legacy section-only API cannot distinguish unpainted from unknown material.
+        return engine.instanceIn.getIngestService().rawIngest0(engine, section, x, y, z, bl, sl, null, true);
     }
 }

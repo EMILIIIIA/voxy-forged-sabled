@@ -261,7 +261,23 @@ public class VoxyRenderSystem {
     // Set if Voxy's Iris LOD pipeline throws while rendering; we then skip LOD-under-shaders for the
     // session so shaders keep working instead of the game crashing every frame.
     private boolean irisLodRenderBroken = false;
+    private IrisRenderState irisState;
+
+    public boolean isLodPassAvailable() {
+        return !this.irisLodRenderBroken || !IrisUtil.irisShaderPackEnabled();
+    }
     private boolean warnedDefaultFramebuffer = false;
+
+    private IrisRenderState captureIrisStateIfEnabled() {
+        // Check the opt-in before touching Iris or allocating/querying any extra GL state.
+        if (!VoxyConfig.CONFIG.irisFullStateCapture || !IrisUtil.irisShaderPackEnabled()) return null;
+        if (this.irisState == null) {
+            this.irisState = this.pipeline instanceof IrisVoxyRenderPipeline iris
+                    ? iris.createRenderState() : new IrisRenderState(12, 10);
+        }
+        this.irisState.capture();
+        return this.irisState;
+    }
 
     public void renderOpaque(Viewport<?> viewport) {
         if (viewport == null) {
@@ -284,7 +300,7 @@ public class VoxyRenderSystem {
             return;
         }
         // If LOD-under-shaders has errored before, keep shaders usable and just skip Voxy LOD.
-        if (this.irisLodRenderBroken && IrisUtil.irisShaderPackEnabled()) {
+        if (!this.isLodPassAvailable()) {
             return;
         }
         // Under Iris the captured viewport can arrive un-sized; size + update it before any framebuffers
@@ -300,35 +316,47 @@ public class VoxyRenderSystem {
         // only plain distance fog to infinity so there is no fog wall at vanilla render distance.
 
         TimingStatistics.resetSamplers();
-
-        long startTime = System.nanoTime();
         TimingStatistics.all.start();
-        GPUTiming.INSTANCE.marker();//Start marker
+        GPUTiming.INSTANCE.marker();
         TimingStatistics.main.start();
 
-        //TODO: optimize
-        int[] oldBufferBindings = new int[10];
-        for (int i = 0; i < oldBufferBindings.length; i++) {
-            oldBufferBindings[i] = glGetIntegeri(GL_SHADER_STORAGE_BUFFER_BINDING, i);
-        }
-
-
         int oldFB = GL11.glGetInteger(GL_DRAW_FRAMEBUFFER_BINDING);
-        int boundFB = oldFB;
-
         int[] dims = new int[4];
         glGetIntegerv(GL_VIEWPORT, dims);
-
-        glViewport(0,0, viewport.width, viewport.height);
-
-        //var target = DefaultTerrainRenderPasses.CUTOUT.getTarget();
-        //boundFB = ((net.minecraft.client.texture.GlTexture) target.getColorAttachment()).getOrCreateFramebuffer(((GlBackend) RenderSystem.getDevice()).getFramebufferManager(), target.getDepthAttachment());
-        if (boundFB == 0) {
-            throw new IllegalStateException("Cannot use the default framebuffer as cannot source from it");
+        // Only restore a snapshot captured for this pass, never one from a previous frame.
+        IrisRenderState snapshot = this.captureIrisStateIfEnabled();
+        int[] oldBufferBindings = new int[10];
+        if (snapshot != null) {
+            snapshot.copyStorageBindings(oldBufferBindings);
+        } else {
+            for (int i = 0; i < oldBufferBindings.length; i++) {
+                oldBufferBindings[i] = glGetIntegeri(GL_SHADER_STORAGE_BUFFER_BINDING, i);
+            }
         }
+        boolean finished = false;
+        try {
+            try {
+                this.drawLodPass(viewport, oldFB, dims);
+            } catch (RuntimeException | LinkageError failure) {
+                if (snapshot == null && !IrisUtil.irisShaderPackEnabled()) throw failure;
+                this.irisLodRenderBroken = true;
+                Logger.error("LOD pass failed, disabling LOD while Iris shaders are active", failure);
+                return;
+            }
+            this.afterLodPass(viewport);
+            finished = true;
+        } finally {
+            if (!finished && snapshot != null) {
+                snapshot.restore(oldFB, dims);
+            } else {
+                resetAfterPass(oldFB, dims, oldBufferBindings);
+            }
+            TimingStatistics.all.stop();
+        }
+    }
 
-        //this.autoBalanceSubDivSize();
-
+    private void drawLodPass(Viewport<?> viewport, int boundFB, int[] dims) {
+        glViewport(0, 0, viewport.width, viewport.height);
         viewport.sableVanillaDepthTexture = 0;
         if (!IrisUtil.irisShadowActive() && VoxyConfig.CONFIG.sableCompat
                 && SableGhostRegistry.hasGhostsNear(this.getEngine(), viewport.cameraX, viewport.cameraZ,
@@ -341,6 +369,7 @@ public class VoxyRenderSystem {
                 viewport.sableSourceViewport.set(dims[0], dims[1], dims[2], dims[3]);
             }
         }
+        viewport.updateDistantWater();
         this.pipeline.preSetup(viewport);
 
         TimingStatistics.E.start();
@@ -355,16 +384,10 @@ public class VoxyRenderSystem {
 
         GPUTiming.INSTANCE.marker();
         //The entire rendering pipeline (excluding the chunkbound thing)
-        try {
-            this.pipeline.runPipeline(viewport, boundFB, dims[2], dims[3]);
-        } catch (Throwable t) {
-            if (IrisUtil.irisShaderPackEnabled()) {
-                Logger.error("Voxy LOD-under-Iris-shaders rendering failed; disabling LOD while shaders are active", t);
-                this.irisLodRenderBroken = true;
-            } else {
-                throw t;
-            }
-        }
+        this.pipeline.runPipeline(viewport, boundFB, dims[2], dims[3]);
+    }
+
+    private void afterLodPass(Viewport<?> viewport) {
         GPUTiming.INSTANCE.marker();
 
         TimingStatistics.main.stop();
@@ -394,7 +417,9 @@ public class VoxyRenderSystem {
         TimingStatistics.postDynamic.stop();
 
         GPUTiming.INSTANCE.tick();
+    }
 
+    private static void resetAfterPass(int oldFB, int[] dims, int[] oldBufferBindings) {
         glBindFramebuffer(GlConst.GL_FRAMEBUFFER, oldFB);
         glViewport(dims[0], dims[1], dims[2], dims[3]);
 
@@ -418,42 +443,8 @@ public class VoxyRenderSystem {
             for (int i = 0; i < oldBufferBindings.length; i++) {
                 glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, oldBufferBindings[i]);
             }
-
-            //((SodiumShader) Iris.getPipelineManager().getPipelineNullable().getSodiumPrograms().getProgram(DefaultTerrainRenderPasses.CUTOUT).getInterface()).setupState(DefaultTerrainRenderPasses.CUTOUT, fogParameters);
         }
-
-        TimingStatistics.all.stop();
-
-        //TimingStatistics.I.start();
-        //glFlush();
-        //TimingStatistics.I.stop();
-
-        /*
-        TimingStatistics.F.start();
-        this.postProcessing.setup(viewport.width, viewport.height, boundFB);
-        TimingStatistics.F.stop();
-
-        this.renderer.renderFarAwayOpaque(viewport, this.chunkBoundRenderer.getDepthBoundTexture());
-
-
-        TimingStatistics.F.start();
-        //Compute the SSAO of the rendered terrain, TODO: fix it breaking depth or breaking _something_ am not sure what
-        this.postProcessing.computeSSAO(viewport.MVP);
-        TimingStatistics.F.stop();
-
-        TimingStatistics.G.start();
-        //We can render the translucent directly after as it is the furthest translucent objects
-        this.renderer.renderFarAwayTranslucent(viewport, this.chunkBoundRenderer.getDepthBoundTexture());
-        TimingStatistics.G.stop();
-
-
-        TimingStatistics.F.start();
-        this.postProcessing.renderPost(viewport, matrices.projection(), boundFB);
-        TimingStatistics.F.stop();
-         */
     }
-
-
 
     private void autoBalanceSubDivSize() {
         //only increase quality while there are very few mesh queues, this stops,

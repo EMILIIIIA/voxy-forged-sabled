@@ -1,6 +1,10 @@
 package me.cortex.voxy.client.core.rendering;
 
 import me.cortex.voxy.client.core.gl.GlBuffer;
+import net.minecraft.client.Minecraft;
+import net.minecraft.tags.FluidTags;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.level.levelgen.Heightmap;
 import me.cortex.voxy.client.core.rendering.util.DepthFramebuffer;
 import me.cortex.voxy.client.core.rendering.util.HiZBuffer;
 // TODO: FogParameters removed in Sodium 0.6.x - fog rendering disabled for now
@@ -15,6 +19,32 @@ public abstract class Viewport <A extends Viewport<A>> {
     //public final HiZBuffer2 hiZBuffer = new HiZBuffer2();
     public final HiZBuffer hiZBuffer = new HiZBuffer();
     public int sableVanillaDepthTexture;
+    public static final int NO_WATER_SECTION = Integer.MIN_VALUE;
+    public int distantWaterSection = NO_WATER_SECTION;
+
+    // The dimension sea level is not the waterline of custom flat worlds. Use the
+    // loaded camera column only. Never request a chunk or scan a column for this.
+    public void updateDistantWater() {
+        this.distantWaterSection = NO_WATER_SECTION;
+        if (this.modelView.m12() < 0.98f) return;
+        var mc = Minecraft.getInstance();
+        var level = mc.level;
+        if (level == null) return;
+        float distance = ChunkBoundRenderer.VANILLA_CULL_DISTANCE;
+        if (distance < 0) distance = java.lang.Math.max(mc.options.getEffectiveRenderDistance() * 16 - 16, 16);
+        if (this.cameraY < level.getMinBuildHeight() + 17 + distance) return;
+        int x = Mth.floor(this.cameraX), z = Mth.floor(this.cameraZ);
+        var chunk = level.getChunkSource().getChunk(x >> 4, z >> 4, ChunkStatus.FULL, false);
+        if (chunk == null || !chunk.hasPrimedHeightmap(Heightmap.Types.MOTION_BLOCKING)) return;
+        int y = chunk.getHeight(Heightmap.Types.MOTION_BLOCKING, x & 15, z & 15);
+        if (y < level.getMinBuildHeight() || !beyondWaterSection(this.cameraY, y, distance)) return;
+        if (chunk.getFluidState(x, y, z).is(FluidTags.WATER)) this.distantWaterSection = y >> 5;
+    }
+
+    static boolean beyondWaterSection(double cameraY, int y, float distance) {
+        // Same upper face + 1 margin as Sodium's isWithinRenderDistance and outline.vsh.
+        return cameraY >= (y & ~15) + 17 + distance;
+    }
     public final org.joml.Vector4i sableSourceViewport = new org.joml.Vector4i();
     public final DepthFramebuffer depthBoundingBuffer = new DepthFramebuffer();
 

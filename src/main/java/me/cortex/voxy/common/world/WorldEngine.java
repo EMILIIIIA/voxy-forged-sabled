@@ -27,7 +27,7 @@ public class WorldEngine {
     public final SectionStorage storage;
     private final Mapper mapper;
     private final ActiveSectionTracker sectionTracker;
-    private ISectionChangeCallback dirtyCallback;
+    private volatile ISectionChangeCallback dirtyCallback;
     private ISectionSaveCallback saveCallback;
     volatile boolean isLive = true;
 
@@ -121,9 +121,8 @@ public class WorldEngine {
         if (section.tracker != this.sectionTracker) {
             throw new IllegalStateException("Section is not from here");
         }
-        if (this.dirtyCallback != null) {
-            this.dirtyCallback.accept(section, changeState, neighborMsk);
-        }
+        var callback = this.dirtyCallback;
+        if (callback != null) callback.accept(section, changeState, neighborMsk);
         //Always mark dirty, even while queued for saving: the saver clears the dirty flag just before it
         // serializes, so a write landing mid-save re-dirties the section and gets picked up by a later save
         // instead of being silently lost

@@ -209,6 +209,7 @@ public class HierarchicalOcclusionTraverser {
             iFillness = Math.pow(iFillness, 2);
             final int requestSize = (int) Math.ceil(iFillness * MAX_REQUEST_QUEUE_SIZE);
             MemoryUtil.memPutInt(ptr, Math.max(0, Math.min(MAX_REQUEST_QUEUE_SIZE, requestSize)));ptr += 4;
+            MemoryUtil.memPutInt(ptr, viewport.distantWaterSection);
         }
     }
 

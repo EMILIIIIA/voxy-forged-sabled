@@ -32,6 +32,7 @@ public class ActiveSectionTracker {
         public volatile int preAcquireCount;
         public volatile int postAcquireCount;
         public volatile T obj;
+        public volatile Throwable failure;
     }
 
     private final AtomicInteger loadedSections = new AtomicInteger();
@@ -144,7 +145,22 @@ public class ActiveSectionTracker {
                         WorldEngine.getZ(key),
                         this);
 
-                status = this.loader.load(section);
+                try {
+                    status = this.loader.load(section);
+                } catch (RuntimeException | Error failure) {
+                    // Never publish a made-up empty section after a transient storage failure.
+                    // All waiters must see the failure, and the next request must be free to retry.
+                    long failedStamp = lock.writeLock();
+                    try {
+                        cache.remove(key);
+                        this.loadedSections.decrementAndGet();
+                        holder.failure = failure;
+                    } finally {
+                        lock.unlockWrite(failedStamp);
+                    }
+                    section._releaseArray();
+                    throw failure;
+                }
 
                 if (status < 0) {
                     //TODO: Instead if throwing an exception do something better, like attempting to regen
@@ -177,12 +193,11 @@ public class ActiveSectionTracker {
             }
             return section;
         } else {
-            //TODO: mark the time the loading started in nanos, then here if it has been a while, spin lock, else jump back to the executing service and do work
-            VarHandle.fullFence();
             while ((section = holder.obj) == null) {
-                VarHandle.fullFence();
-                Thread.onSpinWait();
-                Thread.yield();
+                if (holder.failure != null) {
+                    throw new IllegalStateException("Failed to load " + WorldEngine.pprintPos(key), holder.failure);
+                }
+                java.util.concurrent.locks.LockSupport.parkNanos(50_000L);
             }
 
             //Try to acquire a pre lock

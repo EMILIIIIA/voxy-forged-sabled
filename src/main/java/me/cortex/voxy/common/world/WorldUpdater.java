@@ -10,8 +10,12 @@ public class WorldUpdater {
     //Executes an update to the world and automatically updates all the parent mip layers up to level 4 (e.g. where 1 chunk section is 1 block big)
 
     //NOTE: THIS RUNS ON THE THREAD IT WAS EXECUTED ON, when this method exits, the calling method may assume that VoxelizedSection is no longer needed
-    public static void insertUpdate(WorldEngine into, VoxelizedSection section) {//TODO: add a bitset of levels to update and if it should force update
+    public static void insertUpdate(WorldEngine into, VoxelizedSection section) {
+        insertUpdate(into, section, null);
+    }
 
+    // A batch can delay renderer invalidation while retaining normal section saving.
+    public static void insertUpdate(WorldEngine into, VoxelizedSection section, ISectionChangeCallback deferred) {
         //Do some very cheeky stuff for MiB
         if (VoxyCommon.IS_MINE_IN_ABYSS) {
             int sector = (section.x+512)>>10;
@@ -24,7 +28,14 @@ public class WorldUpdater {
         final var vdat = section.section;
 
         for (int lvl = 0; lvl <= MAX_LOD_LAYER; lvl++) {
-            var worldSection = into.acquire(lvl, section.x >> (lvl + 1), section.y >> (lvl + 1), section.z >> (lvl + 1));
+            WorldSection worldSection;
+            try {
+                worldSection = into.acquire(lvl, section.x >> (lvl + 1), section.y >> (lvl + 1), section.z >> (lvl + 1));
+            } catch (RuntimeException | Error failure) {
+                // A child held for propagation must not outlive a failed parent load.
+                if (previousSection != null) previousSection.release();
+                throw failure;
+            }
 
             int emptinessStateChange = 0;
             //Propagate the child existence state of the previous iteration to this section
@@ -117,7 +128,14 @@ public class WorldUpdater {
                     neighbors |= ((section.z^(section.z+1))>>(lvl+1))==0?0:1<<5;//+z
                 }
 
-                into.markDirty(worldSection, (didStateChange?UPDATE_TYPE_BLOCK_BIT:0)|(emptinessStateChange!=0?UPDATE_TYPE_CHILD_EXISTENCE_BIT:0), neighbors);
+                int flags = (didStateChange ? UPDATE_TYPE_BLOCK_BIT : 0)
+                        | (emptinessStateChange != 0 ? UPDATE_TYPE_CHILD_EXISTENCE_BIT : 0);
+                if (deferred == null) {
+                    into.markDirty(worldSection, flags, neighbors);
+                } else {
+                    worldSection.markDirty();
+                    deferred.accept(worldSection, flags, neighbors);
+                }
             }
 
             //Need to release the section after using it

@@ -21,33 +21,22 @@ public class StorageConfigUtil {
             throw new RuntimeException(e);
         }
         var json = path.resolve("config.json");
-        T config = null;
         if (Files.exists(json)) {
             try {
-                config = Serialization.GSON.fromJson(Files.readString(json), clz);
-                if (config == null) {
-                    Logger.error("Config deserialization null, reverting to default");
-                } else {
-                    if (!verifier.test(config)) {
-                        Logger.error("Config section storage null, reverting to default");
-                        config = null;
-                    }
-                }
+                T existing = Serialization.GSON.fromJson(Files.readString(json), clz);
+                if (existing != null && verifier.test(existing)) return existing;
+                Logger.error("Invalid Voxy storage config, leaving it untouched: " + json);
             } catch (Exception e) {
-                Logger.error("Failed to load the storage configuration file, resetting it to default, this will probably break your save if you used a custom storage config", e);
+                Logger.error("Cannot read Voxy storage config, leaving it untouched: " + json, e);
             }
+            return defaultConfig.get();
         }
 
-        if (config == null) {
-            config = defaultConfig.get();
-        }
+        T config = java.util.Objects.requireNonNull(defaultConfig.get());
         try {
-            Files.writeString(json, Serialization.GSON.toJson(config));
+            Files.writeString(json, Serialization.GSON.toJson(config), java.nio.file.StandardOpenOption.CREATE_NEW);
         } catch (Exception e) {
-            throw new RuntimeException("Failed write the config, aborting!", e);
-        }
-        if (config == null) {
-            throw new IllegalStateException("Config is still null\n");
+            throw new RuntimeException("Failed to create storage config " + json, e);
         }
         return config;
     }

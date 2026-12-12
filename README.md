@@ -1,6 +1,12 @@
 # Voxy Forged Sabled
 
-Voxy Forged Sabled 是面向 **Minecraft 1.21.1 / NeoForge** 的 Voxy 分支。它为 Sable 物理结构和附在上面的 Create 装配体生成 Voxy LOD。客户端收到结构后会缓存外观；结构离开 Sable 的渲染或追踪范围时，Voxy 可以继续绘制最后一份快照。
+Voxy Forged Sabled 是面向 **Minecraft 1.21.1 / NeoForge** 的 Voxy 分支。它为 Sable 物理结构和附在上面的 Create 装配体生成 Voxy LOD。结构离开 Sable 的渲染或追踪范围后，Voxy 可以继续绘制最后一份快照。
+
+## 1.1.5 更新
+
+- 修复高空垂直俯视升降时，超出 Sodium 绘制范围的海面可能闪黑或消失的问题。低空偶发的轻微闪烁仍在观察。
+- 改善 Sable 结构与螺旋桨、舵面等附件的远近景交接。可选择周期检查，或在结构停止跟踪时采集并异步写入。
+- 修复伪装楼梯面错位、轴承端面缺失和部分 Create 方块的连接纹理问题。改进模型去重、存档恢复、导入和后台任务退出处理。
 
 ## 兼容性
 
@@ -17,7 +23,7 @@ Voxy Forged Sabled 是面向 **Minecraft 1.21.1 / NeoForge** 的 Voxy 分支。�
 ## 安装与升级
 
 1. 退出游戏，备份现有的 Voxy JAR。
-2. 将运行用的 `voxy-1.1.4.jar` 放进实例的 `mods`，同一个实例只保留一个 Voxy JAR。
+2. 将运行用的 `voxy-1.1.5.jar` 放进实例的 `mods`，同一个实例只保留一个 Voxy JAR。
 3. 进世界后靠近要记录的飞机，等 Sable 同步船体及移动部件，再飞远观察交接。
 
 从旧版升级时，已冻结的历史快照会继续使用当时保存的几何。靠近结构后执行 `/voxy sable rebake`，再离开 Sable 的渲染范围，即可用新的体素分配替换旧快照。
@@ -40,7 +46,10 @@ LOD 快照是静态的。极远处会简化薄片和小型部件；流体动画�
 | 配置项 | 默认值 | 用途 |
 | --- | --- | --- |
 | `sable_compat` | `true` | 启用 Sable 快照捕获和交接 |
-| `sable_ghost_persist` | `true` | 将已发布的快照保存到实例的 `voxysable/` |
+| `sable_ghost_persist` | `true` | 将快照保存在当前世界 Voxy 数据目录的 `sable/` 子目录 |
+| `sable_periodic_refresh` | `true` | 定期检查结构变化以准备交接。设为 `false` 后，在 Sable 停止跟踪时采集，异步写入后更新远景。交接可能稍晚 |
+| `sable_bake_interval_ticks` | `20` | 周期检查的间隔，正常速度下 20 tick 约为 1 秒 |
+| `iris_full_state_capture` | `false` | 仅当 Iris 下 LOD 绘制报错后画面异常时建议启用。每次光影 LOD 绘制前额外保存 OpenGL 状态，供异常退出时恢复 |
 | `sable_ghost_hull` | `false` | 启用可选的纯色外壳补位 |
 | `sable_server_range_blocks` | `0` | 保持 Sable 原来的同步距离；正值仅影响集成服务器，会增加结构加载开销 |
 | `sable_ghost_prune_ticks` | `0` | 禁用基于客户端缺失状态的自动清理 |
@@ -61,7 +70,7 @@ LOD 快照是静态的。极远处会简化薄片和小型部件；流体动画�
 .\gradlew.bat build
 ```
 
-Linux 或 macOS 使用 `./gradlew build`。产物位于 `build/libs/voxy-1.1.4.jar`。Sable API 参考 JAR 用于编译；运行时由玩家自己的模组实例提供。
+Linux 或 macOS 使用 `./gradlew build`。产物位于 `build/libs/voxy-1.1.5.jar`。Sable API 参考 JAR 用于编译；运行时由玩家自己的模组实例提供。
 
 反馈渲染问题时，请附上 Minecraft、NeoForge、Sable、Create 和 Iris 版本、模拟距离、渲染距离以及相关日志。若启用光影，请注明光影包名称。
 

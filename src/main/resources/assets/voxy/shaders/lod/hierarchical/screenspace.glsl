@@ -70,6 +70,20 @@ void setupScreenspace(in UnpackedNode node) {
     vec4 P000 = VP * vec4(basePos, 1);
     mat3x4 Axis = mat3x4(VP) * float(32<<node.lodLevel);
 
+    // A surface ancestor can straddle the eye plane. Its projected back corners
+    // flip xy and can make even the seabed occlude the water. Use a conservative
+    // screen bound there. Keep normal Hi-Z and LOD selection for its children.
+    if (distantWaterSection != (-2147483647 - 1) &&
+            node.pos.y == (distantWaterSection >> node.lodLevel)) {
+        float minW = P000.w + min(Axis[0].w, 0.0) + min(Axis[1].w, 0.0) + min(Axis[2].w, 0.0);
+        if (minW <= 0.001) {
+            minBB = vec3(0.0);
+            maxBB = vec3(1.0);
+            screenSize = 1.0;
+            return;
+        }
+    }
+
     vec4 P100 = Axis[0] + P000;
     vec4 P001 = Axis[2] + P000;
     vec4 P101 = Axis[2] + P100;

@@ -86,11 +86,9 @@ public class ImportManager {
         try {
             engine.acquireRef();
             synchronized (this) {
-                if (this.activeImporters.containsKey(engine)) {
-                    return false;
-                }
+                if (this.activeImporters.containsKey(engine)) return false;
+                return this.tryRunImport(factory.get());
             }
-            return this.tryRunImport(factory.get());
         } finally {
             engine.releaseRef();
         }
@@ -106,21 +104,12 @@ public class ImportManager {
         }
         task.shutdown();
         synchronized (this) {
-            this.activeImporters.remove(engine);
+            this.activeImporters.remove(engine, task);
         }
         return true;
     }
 
     private synchronized void jobFinished(ImportTask task) {
-        //if (!task.isCompleted()) {
-        //    throw new IllegalStateException();
-        //}
-
-        var remTask = this.activeImporters.remove(task.importer.getEngine());
-        if (remTask != null) {
-            if (remTask != task) {
-                throw new IllegalStateException();
-            }
-        }
+        this.activeImporters.remove(task.importer.getEngine(), task);
     }
 }
