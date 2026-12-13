@@ -57,6 +57,7 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
     private final FullscreenBlit depthCopy = new FullscreenBlit("voxy:post/fullscreen2.vert", "voxy:post/depth_copy.frag");
 
     private FullscreenBlit sableDepthCoverage;
+    private final Matrix4f sceneToLod = new Matrix4f();
 
     public final DepthFramebuffer fb = new DepthFramebuffer(GL_DEPTH24_STENCIL8);
 
@@ -186,10 +187,11 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
         glStencilMask(0xFF);
         glClearNamedFramebufferfi(targetFb, GL_DEPTH_STENCIL, 0, 1.0f, 1);
 
-        // Mark the exact pixels where the scene already has terrain. Keep the depth buffer open
-        // for the Sable pass, which tests against the same scene-depth pixels in its shader.
+        // Seed the same scene pixels in LOD depth space. Otherwise Hi-Z and the
+        // section visibility pass see empty sky behind every nearby wall.
         glColorMask(false, false, false, false);
-        glDisable(GL_DEPTH_TEST);
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_ALWAYS);
         glEnable(GL_STENCIL_TEST);
         glStencilFunc(GL_ALWAYS, 0, 1);
         glStencilMask(1);
@@ -199,6 +201,9 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
         glBindSampler(0, DEPTH_SAMPLER);
         var source = viewport.sableSourceViewport;
         glUniform4i(1, source.x, source.y, source.z, source.w);
+        viewport.vanillaProjection.invert(this.sceneToLod).mulLocal(viewport.projection);
+        this.sceneToLod.getToAddress(SCRATCH);
+        nglUniformMatrix4fv(2, 1, false, SCRATCH);
         this.sableDepthCoverage.blit();
 
         glColorMask(true, true, true, true);
@@ -206,6 +211,22 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
         glStencilMask(0xFF);
         glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
         glStencilFunc(GL_EQUAL, 1, 1);
+    }
+
+    // Only opaque Sable fragments set stencil bit 1 over existing scene geometry.
+    // Remove the temporary occluders before SSAO, composition and translucent ghosts.
+    protected final void clearSableOccluders() {
+        this.fb.bind();
+        glEnable(GL_DEPTH_TEST);
+        glEnable(GL_STENCIL_TEST);
+        glDepthMask(true);
+        glColorMask(false, false, false, false);
+        glDepthFunc(GL_ALWAYS);
+        glStencilFunc(GL_EQUAL, 0, 0xFF);
+        this.depthMaskBlit.blit(); // fullscreen2.vert writes far depth
+        glStencilFunc(GL_EQUAL, 1, 1);
+        glDepthFunc(GL_LEQUAL);
+        glColorMask(true, true, true, true);
     }
 
     private static final long SCRATCH = MemoryUtil.nmemAlloc(4*4*4);

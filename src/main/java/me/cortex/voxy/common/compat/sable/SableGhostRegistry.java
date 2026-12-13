@@ -50,18 +50,47 @@ public final class SableGhostRegistry {
     public static final long GHOST_VOXEL_BIT = 1L;
 
     public static boolean hasGhostsNear(WorldEngine engine, double cameraX, double cameraZ, int radiusChunks) {
-        var registry = REGISTRIES.get(engine);
-        if (registry == null || !registry.hasGhosts) return false;
-        int cx = (int) Math.floor(cameraX) >> 4;
-        int cz = (int) Math.floor(cameraZ) >> 4;
-        synchronized (registry.lock) {
-            for (long key : registry.sections.keySet()) {
-                if (Math.abs(unkeyX(key) - cx) <= radiusChunks && Math.abs(unkeyZ(key) - cz) <= radiusChunks) {
-                    return true;
-                }
+        return sectionPositions(engine).hasNearby(cameraX, cameraZ, radiusChunks);
+    }
+
+    // Snapshot coordinates, never mutable voxel maps. Projecting them must not
+    // hold the registry lock while an unload writer is publishing a ship.
+    public static final class SectionPositions {
+        private static final SectionPositions EMPTY = new SectionPositions(new int[0]);
+        private final int[] xyz;
+
+        private SectionPositions(int[] xyz) { this.xyz = xyz; }
+        public int size() { return xyz.length / 3; }
+        public int x(int i) { return xyz[3 * i]; }
+        public int y(int i) { return xyz[3 * i + 1]; }
+        public int z(int i) { return xyz[3 * i + 2]; }
+
+        public boolean hasNearby(double cameraX, double cameraZ, int radius) {
+            int cx = (int) Math.floor(cameraX) >> 4;
+            int cz = (int) Math.floor(cameraZ) >> 4;
+            for (int i = 0; i < size(); ++i) {
+                if (Math.abs(x(i) - cx) <= radius && Math.abs(z(i) - cz) <= radius) return true;
             }
+            return false;
         }
-        return false;
+    }
+
+    public static SectionPositions sectionPositions(WorldEngine engine) {
+        var registry = REGISTRIES.get(engine);
+        if (registry == null || !registry.hasGhosts) return SectionPositions.EMPTY;
+        synchronized (registry.lock) {
+            if (registry.positions == null) {
+                int[] xyz = new int[registry.sections.size() * 3];
+                int next = 0;
+                for (GhostSection section : registry.sections.values()) {
+                    xyz[next++] = section.sx;
+                    xyz[next++] = section.sy;
+                    xyz[next++] = section.sz;
+                }
+                registry.positions = new SectionPositions(xyz);
+            }
+            return registry.positions;
+        }
     }
 
     private static final Map<WorldEngine, SableGhostRegistry> REGISTRIES = new ConcurrentHashMap<>();
@@ -96,6 +125,7 @@ public final class SableGhostRegistry {
     private final Map<UUID, GhostShip> ships = new HashMap<>();
     private final Object lock = new Object();
     private volatile boolean hasGhosts;
+    private SectionPositions positions; // guarded by lock, invalidated only when keys change
 
     private SableGhostRegistry(final WorldEngine engine) {
         this.engine = engine;
@@ -246,6 +276,7 @@ public final class SableGhostRegistry {
                 if (ghost == null) {
                     ghost = new GhostSection(unkeyX(sectionKey), unkeyY(sectionKey), unkeyZ(sectionKey));
                     this.sections.put(sectionKey, ghost);
+                    this.positions = null;
                 }
                 if (newCells == null) {
                     ghost.parts.remove(id);
@@ -442,6 +473,7 @@ public final class SableGhostRegistry {
                 synchronized (ghost) {
                     if (ghost.ghost.isEmpty() && ghost.baseline.isEmpty()) {
                         this.sections.remove(sectionKey);
+                        this.positions = null;
                         continue;
                     }
                     wanted = new Long2LongOpenHashMap(ghost.ghost);
@@ -461,6 +493,7 @@ public final class SableGhostRegistry {
                 synchronized (ghost) {
                     if (ghost.ghost.isEmpty() && ghost.baseline.isEmpty()) {
                         this.sections.remove(sectionKey);
+                        this.positions = null;
                     }
                 }
             }

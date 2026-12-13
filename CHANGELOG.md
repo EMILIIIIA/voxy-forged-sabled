@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.6 — 2026-12-13
+
+- Preserve scene occlusion during Sable LOD visibility checks and reject unrelated faces earlier in the vertex shader. This reduces rendering work near dense machinery.
+- Skip the extra near-depth pass when all nearby Sable snapshot sections are outside the camera frustum.
+- Limit the extra Iris depth write to the projected bounds of visible Sable snapshots. Preserve existing scissor state and use the full viewport when projection bounds are uncertain.
+
 ## 1.1.5 — 2026-12-13
 
 - Fixed high-altitude ocean flicker when looking straight down and flying vertically beyond the vanilla water render range. Low-altitude flicker remains under observation.

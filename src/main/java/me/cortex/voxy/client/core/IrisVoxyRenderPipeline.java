@@ -14,6 +14,7 @@ import me.cortex.voxy.client.core.rendering.util.UploadStream;
 import me.cortex.voxy.client.iris.IrisVoxyRenderPipelineData;
 import net.irisshaders.iris.shaderpack.materialmap.WorldRenderingSettings;
 import org.joml.Matrix4f;
+import org.joml.Vector4i;
 import org.lwjgl.opengl.GL30;
 
 import java.util.List;
@@ -31,6 +32,8 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
     private final FullscreenBlit depthBlit = new FullscreenBlit("voxy:post/blit_texture_depth_cutout.frag");
     private FullscreenBlit sableDepthBlit;
     private GlTexture sableStencilView;
+    private final Vector4i sableRect = new Vector4i();
+    private final DepthScissor sableScissor = new DepthScissor();
 
     public final DepthFramebuffer fbTranslucent = new DepthFramebuffer(this.fb.getFormat());
 
@@ -182,6 +185,8 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
             glStencilFunc(GL_EQUAL, 1, 1);//Restore vanilla coverage. Bit 1 identifies drawn Sable fragments.
             glDepthFunc(GL_LEQUAL);
             glColorMask(true, true, true, true);
+        } else if (viewport.sableVanillaDepthTexture != 0) {
+            this.clearSableOccluders();
         }
 
         glTextureBarrier();
@@ -234,6 +239,7 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
         }
 
         var source = viewport.sableSourceViewport;
+        viewport.sableRegion.rectangle(source, this.sableRect);
         glViewport(source.x, source.y, source.z, source.w);
         glColorMask(false, false, false, false);
         glDepthMask(true);
@@ -241,12 +247,44 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
         glBindSampler(1, 0);
         glBindTextureUnit(1, this.sableStencilView.id);
         try {
+            this.sableScissor.begin(this.sableRect, source);
             AbstractRenderPipeline.transformBlitDepth(this.sableDepthBlit, depth.id, sourceFramebuffer,
                     viewport, new Matrix4f(viewport.vanillaProjection).mul(viewport.modelView));
         } finally {
+            this.sableScissor.end();
             glBindTextureUnit(1, 0);
             glColorMask(true, true, true, true);
             glViewport(0, 0, viewport.width, viewport.height);
+        }
+    }
+
+    // Keep the original viewport and UVs even when Iris renders into a scaled
+    // subregion. Intersect any existing clip and restore both box and enable bit.
+    static final class DepthScissor {
+        private final int[] saved = new int[4];
+        private boolean changed, enabled;
+
+        void begin(Vector4i rect, Vector4i source) {
+            changed = false;
+            if (rect.equals(source)) return;
+            enabled = glIsEnabledi(GL_SCISSOR_TEST, 0);
+            glGetIntegeri_v(GL_SCISSOR_BOX, 0, saved);
+            if (enabled) {
+                int x = Math.max(rect.x, saved[0]);
+                int y = Math.max(rect.y, saved[1]);
+                int endX = Math.min(rect.x + rect.z, saved[0] + saved[2]);
+                int endY = Math.min(rect.y + rect.w, saved[1] + saved[3]);
+                rect.set(x, y, Math.max(0, endX - x), Math.max(0, endY - y));
+            }
+            changed = true;
+            glScissorIndexed(0, rect.x, rect.y, rect.z, rect.w);
+            if (!enabled) glEnablei(GL_SCISSOR_TEST, 0);
+        }
+
+        void end() {
+            if (!changed) return;
+            if (!enabled) glDisablei(GL_SCISSOR_TEST, 0);
+            glScissorIndexed(0, saved[0], saved[1], saved[2], saved[3]);
         }
     }
 

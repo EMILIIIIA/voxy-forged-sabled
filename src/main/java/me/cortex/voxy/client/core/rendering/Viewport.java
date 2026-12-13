@@ -19,6 +19,7 @@ public abstract class Viewport <A extends Viewport<A>> {
     //public final HiZBuffer2 hiZBuffer = new HiZBuffer2();
     public final HiZBuffer hiZBuffer = new HiZBuffer();
     public int sableVanillaDepthTexture;
+    public final SableViewRegion sableRegion = new SableViewRegion();
     public static final int NO_WATER_SECTION = Integer.MIN_VALUE;
     public int distantWaterSection = NO_WATER_SECTION;
 

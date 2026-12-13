@@ -2,6 +2,12 @@
 
 Voxy Forged Sabled 是面向 **Minecraft 1.21.1 / NeoForge** 的 Voxy 分支。它为 Sable 物理结构和附在上面的 Create 装配体生成 Voxy LOD。结构离开 Sable 的渲染或追踪范围后，Voxy 可以继续绘制最后一份快照。
 
+## 1.1.6 更新
+
+- 优化大型机械附近的 Sable 渲染。近景遮挡信息会参与区段剔除，绘制时也会更早跳过不属于当前批次的面。
+- 附近的结构快照全部位于视野外时，跳过额外的近景深度处理。
+- 使用 Iris 时，将 Sable 额外深度回写限制在可见结构的投影范围内。相机穿过结构包围盒等情况下保留完整视口，避免裁掉机体。
+
 ## 1.1.5 更新
 
 - 修复高空垂直俯视升降时，超出 Sodium 绘制范围的海面可能闪黑或消失的问题。低空偶发的轻微闪烁仍在观察。
@@ -23,7 +29,7 @@ Voxy Forged Sabled 是面向 **Minecraft 1.21.1 / NeoForge** 的 Voxy 分支。�
 ## 安装与升级
 
 1. 退出游戏，备份现有的 Voxy JAR。
-2. 将运行用的 `voxy-1.1.5.jar` 放进实例的 `mods`，同一个实例只保留一个 Voxy JAR。
+2. 将运行用的 `voxy-1.1.6.jar` 放进实例的 `mods`，同一个实例只保留一个 Voxy JAR。
 3. 进世界后靠近要记录的飞机，等 Sable 同步船体及移动部件，再飞远观察交接。
 
 从旧版升级时，已冻结的历史快照会继续使用当时保存的几何。靠近结构后执行 `/voxy sable rebake`，再离开 Sable 的渲染范围，即可用新的体素分配替换旧快照。
@@ -70,7 +76,7 @@ LOD 快照是静态的。极远处会简化薄片和小型部件；流体动画�
 .\gradlew.bat build
 ```
 
-Linux 或 macOS 使用 `./gradlew build`。产物位于 `build/libs/voxy-1.1.5.jar`。Sable API 参考 JAR 用于编译；运行时由玩家自己的模组实例提供。
+Linux 或 macOS 使用 `./gradlew build`。产物位于 `build/libs/voxy-1.1.6.jar`。Sable API 参考 JAR 用于编译；运行时由玩家自己的模组实例提供。
 
 反馈渲染问题时，请附上 Minecraft、NeoForge、Sable、Create 和 Iris 版本、模拟距离、渲染距离以及相关日志。若启用光影，请注明光影包名称。
 

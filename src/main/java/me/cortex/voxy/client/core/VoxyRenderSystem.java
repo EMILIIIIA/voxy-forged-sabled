@@ -46,7 +46,6 @@ import org.lwjgl.opengl.GL11;
 import java.util.Arrays;
 import java.util.List;
 
-import me.cortex.voxy.common.compat.sable.SableGhostRegistry;
 
 import static org.lwjgl.opengl.GL11.GL_VIEWPORT;
 import static org.lwjgl.opengl.GL11.glGetIntegerv;
@@ -359,8 +358,9 @@ public class VoxyRenderSystem {
         glViewport(0, 0, viewport.width, viewport.height);
         viewport.sableVanillaDepthTexture = 0;
         if (!IrisUtil.irisShadowActive() && VoxyConfig.CONFIG.sableCompat
-                && SableGhostRegistry.hasGhostsNear(this.getEngine(), viewport.cameraX, viewport.cameraZ,
-                        Minecraft.getInstance().options.getEffectiveRenderDistance() + 2)) {
+                && viewport.sableRegion.update(this.getEngine(), viewport,
+                        Minecraft.getInstance().options.getEffectiveRenderDistance() + 2,
+                        VoxyConfig.CONFIG.earthCurveRatio >= 50)) {
             int attachmentType = glGetNamedFramebufferAttachmentParameteri(boundFB, GL_DEPTH_ATTACHMENT,
                     GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE);
             if (attachmentType == GL_TEXTURE && dims[2] > 0 && dims[3] > 0) {
